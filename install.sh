@@ -21,7 +21,7 @@ for app in "$HOME/.claude" "$HOME/.codex"; do
   cat > "$app/skills/video/SKILL.md" <<STUB
 ---
 name: video
-description: Download videos (and Reddit/X photos) from YouTube, Reddit, RedGifs, TikTok, Instagram, X, XNXX, Pornhub and xHamster, or every video open in Chrome tabs; fetch YouTube transcripts. Saves H.264 MP4 files.
+description: Download videos (and Reddit/X photos) from YouTube, Reddit, TikTok, Instagram, X and other video sites, or every video open in Chrome tabs; fetch YouTube transcripts. Use it for any video link. Saves H.264 MP4 files.
 ---
 
 This is a pointer. The skill is installed in "$here".
