@@ -4,8 +4,8 @@ A skill for AI assistants. It lets your AI download videos for you: you paste a 
 "download every video I have open in Chrome", and the files appear in your Downloads folder
 as MP4s that play on any device.
 
-**Sites:** YouTube, Reddit (videos, photos and photo slideshows), RedGifs, TikTok, Instagram,
-X/Twitter (videos and photos), XNXX, Pornhub and xHamster. It can also fetch YouTube
+**Sites:** YouTube, Reddit (videos, photos and photo slideshows), TikTok, Instagram,
+X/Twitter (videos and photos) and more. It can also fetch YouTube
 transcripts and subtitles.
 
 Only download videos you have the right to keep, and follow each site's rules.
