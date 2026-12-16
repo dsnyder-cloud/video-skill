@@ -1,0 +1,6 @@
+.runtime/
+.codex-storage/
+__pycache__/
+*.pyc
+.DS_Store
+settings.local.json

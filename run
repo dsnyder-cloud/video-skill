@@ -1,0 +1,32 @@
+#!/bin/sh
+# Launcher: puts this folder's ffmpeg, Node and yt-dlp first on PATH, then runs the skill's script.
+#   ./run URL [options]      same arguments as skill/scripts/download_video.py
+#   ./run --chrome-tabs [--list] [options]   every supported video open in Chrome tabs (--list: only show them)
+#   ./run --doctor           show tool versions
+#   ./run --tool NAME ARGS   run yt-dlp, ffmpeg, ffprobe or node from the runtime
+set -eu
+base="$(cd "$(dirname "$0")" && pwd)"
+if [ "$base" = "/Volumes/Storage/AI Projects/projects/video-skill" ]; then
+  python3 -B "$base/../../tools/storage/external_run.py" status >/dev/null
+fi
+[ -x "$base/.runtime/env/bin/yt-dlp" ] || { echo "Runtime missing: run $base/bootstrap-mac.sh"; exit 3; }
+export PATH="$base/.runtime/env/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
+mkdir -p "$base/.runtime/tmp" "$base/.runtime/cache"
+export TMPDIR="$base/.runtime/tmp" XDG_CACHE_HOME="$base/.runtime/cache"
+case "${1:-}" in
+  --doctor)
+    printf 'yt-dlp  %s\n' "$(yt-dlp --version)"
+    printf 'ffmpeg  %s\n' "$(ffmpeg -version | head -1 | cut -d' ' -f3)"
+    printf 'node    %s\n' "$(node --version)"
+    python3 -c 'import yt_dlp_ejs; print("ejs     " + getattr(yt_dlp_ejs, "__version__", "installed"))' 2>/dev/null || echo "ejs     missing"
+    exit 0 ;;
+  --tool) shift; exec "$@" ;;
+esac
+script=download_video.py
+[ "${1:-}" != --chrome-tabs ] || { shift; script=chrome_tabs.py; }
+# Settings: settings.json (shared defaults), overridden by settings.local.json if present (your own, never committed).
+eval "$(python3 -I -c 'import json,os,shlex,sys; s=json.load(open(sys.argv[1])); s.update(json.load(open(sys.argv[2])) if os.path.exists(sys.argv[2]) else {}); print("export VIDEO_DOWNLOAD_DIR="+shlex.quote(os.path.expanduser(s["download_folder"]))); print("auto_cookies="+shlex.quote(s.get("cookies_browser") or "")); print("h264="+("1" if s.get("h264") else ""))' "$base/settings.json" "$base/settings.local.json")"
+set -- --js-runtimes "node:$base/.runtime/env/bin/node" "$@"
+[ -z "$auto_cookies" ] || set -- --auto-cookies "$auto_cookies" "$@"
+[ -z "$h264" ] || set -- --h264 "$@"
+exec python3 -B "$base/skill/scripts/$script" "$@"

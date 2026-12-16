@@ -1,0 +1,9 @@
+name: video
+channels: [conda-forge]
+dependencies:
+  - python=3.12
+  - ffmpeg
+  - nodejs
+  - pip
+  - pip:
+      - yt-dlp[default,curl-cffi]

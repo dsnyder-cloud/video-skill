@@ -1,0 +1,4 @@
+Upstream: https://github.com/daymade/claude-code-skills (folder youtube-downloader)
+Commit: c902b636ebcdd7cbfe723c2529225117c68309c0 (2026-12-16)
+Licence: MIT (LICENSE, copyright daymade)
+skill/ was copied unchanged in the first commit of this repo; later commits are our changes.
