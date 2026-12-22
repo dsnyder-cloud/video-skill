@@ -355,6 +355,25 @@ def published_dates(channel_id: str) -> Dict[str, str]:
         return {}
 
 
+def watch_date(video_id: str) -> Optional[str]:
+    """Older uploads can fall out of the channel feed. Require a matching video ID."""
+    if not VIDEO_ID.fullmatch(video_id):
+        return None
+    try:
+        with urlopen("https://www.youtube.com/watch?v=" + video_id, timeout=12) as response:
+            page = response.read(4_000_000).decode("utf-8", "replace")
+        if ('"videoId":"' + video_id + '"') not in page:
+            return None
+        stamp = re.search(r'<meta itemprop="datePublished" content="([^"]+)"', page)
+        if stamp:
+            value = datetime.fromisoformat(stamp[1].replace("Z", "+00:00"))
+            if value.tzinfo:
+                return value.astimezone(timezone.utc).date().isoformat()
+    except (OSError, ValueError, HTTPException):
+        pass
+    return None
+
+
 def release_sidecars(chan: dict, rows: list) -> Tuple[int, int]:
     """Create only missing episode NFOs. A video stays downloaded if its metadata fails."""
     dates = None
@@ -369,7 +388,7 @@ def release_sidecars(chan: dict, rows: list) -> Tuple[int, int]:
                 continue
             if dates is None:
                 dates = published_dates(chan["channel_id"])
-            date = dates.get(row["id"])
+            date = dates.get(row["id"]) or watch_date(row["id"])
             source = "youtube_published"
             if not date:
                 match = re.search(r"(\d{4}-\d{2}-\d{2})(?: \[[\w-]{11}\])?$", video.stem)

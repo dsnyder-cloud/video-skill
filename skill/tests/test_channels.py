@@ -230,7 +230,7 @@ class ReleaseDates(unittest.TestCase):
                 self.assertEqual(root.findtext("title"), row["title"])
                 self.assertEqual(root.findtext("uniqueid"), row["id"])
                 self.assertEqual(root.findtext("datesource"), "youtube_published")
-            with patch.object(channels, "published_dates", return_value={}):
+            with patch.object(channels, "published_dates", return_value={}), patch.object(channels, "watch_date", return_value=None):
                 self.assertEqual(channels.release_sidecars(chan, [row]), (0, 0))
                 side.unlink()
                 self.assertEqual(channels.release_sidecars(chan, [row]), (1, 0))
@@ -246,7 +246,7 @@ class ReleaseDates(unittest.TestCase):
                 movie.touch()
                 Path(env["VIDEO_RESULT_FILE"]).write_text(str(movie) + "\n")
                 return argparse.Namespace(returncode=0)
-            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "published_dates", return_value={}):
+            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "published_dates", return_value={}), patch.object(channels, "watch_date", return_value=None):
                 with redirect_stdout(io.StringIO()):
                     channels.fetch([video(1)], chan, settings)
                     self.assertFalse(movie.with_suffix(".nfo").exists())
@@ -255,6 +255,13 @@ class ReleaseDates(unittest.TestCase):
                 xml = channels.ET.parse(movie.with_suffix(".nfo"))
                 self.assertEqual(xml.findtext("aired"), "2026-03-07")
                 self.assertEqual(xml.findtext("showtitle"), "Example")
+
+    def test_watch_publication_date(self):
+        page = b'"videoId":"abcdefghijk"<meta itemprop="datePublished" content="2025-12-30T23:40:00-08:00">'
+        with patch.object(channels, "urlopen", return_value=io.BytesIO(page)):
+            self.assertEqual(channels.watch_date("abcdefghijk"), "2025-12-31")
+        with patch.object(channels, "urlopen", return_value=io.BytesIO(page)):
+            self.assertIsNone(channels.watch_date("12345678901"))
 
     def test_utc(self):
         feed = b'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015"><entry><yt:videoId>abcd1234567</yt:videoId><published>2026-10-03T22:05:01-07:00</published></entry></feed>'
