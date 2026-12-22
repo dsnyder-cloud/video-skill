@@ -114,6 +114,38 @@ When Dave asks to download the videos in his Chrome tabs ("download my open tabs
 3. Tabs are never closed or changed.
 4. The first time, macOS asks Dave to allow controlling Google Chrome (System Settings > Privacy & Security > Automation). Claude's command sandbox may block AppleScript; if the tab read fails that way, run it outside the sandbox.
 
+## Follow YouTube Channels (Dave, 2026-12-22)
+
+A subscription without the YouTube website: a channel is set up once, and its new videos are then downloaded into its own folder by a background check. Everything goes through `run --channels COMMAND`. YouTube only.
+
+**"Subscribe to this channel" / "follow this channel":**
+
+1. Run `run --channels add "<channel link, @name, channel ID, or the link of one of its videos>"`.
+2. **The first time only**, the command stops (exit code 4) and prints the questions about the defaults: parent folder (one folder per channel inside it), file names, how often to look, quality, whether Shorts and finished live streams count. Ask the person those questions in plain words, with the standard choice named for each. Save the answers with `run --channels defaults --parent "<folder>" --filename "<name>" --every <time> --quality <q> [--shorts] [--live]` (or `run --channels defaults --standard` if they want every standard choice), then run the `add` again. Never choose the defaults for them.
+3. From then on `add` needs nothing more: the channel follows the defaults. Only when the person says this channel should differ, give the same options to `add` (or later to `set`): `--folder`, `--filename`, `--every`, `--quality`, `--shorts`/`--no-shorts`, `--live`/`--no-live`, `--audio`, plus `--name "<their own name for it>"`, `--match TEXT` / `--skip TEXT` (only / never titles with that text).
+4. Setting a channel up downloads nothing old: what is on the channel that day counts as already there. If they also want its newest ones now, add `--latest N`.
+5. If the output says the background check is off, run `run --channels schedule on` (see below) and say so.
+
+**Options in words:**
+
+- Folder: `--parent PATH` (defaults only) means one folder per channel inside PATH. `--folder` takes the whole pattern and may contain `{downloads}` (the skill's download folder) and `{channel}`; without `{channel}` every channel shares that one folder.
+- File name, without the ending: `{title}`, `{channel}`, `{date}` (the upload date, 2026-12-22), `{id}`, e.g. `"{date} {title}"`. A yt-dlp template (`%(…)s`) also works. Two different videos that would get the same name: the second gets ` [ID]` at its end.
+- Interval: `30m`, `2h`, `1d`, `1w`; 15 minutes at least.
+- `run --channels set "<channel>" …` changes one channel; `--default FIELD` (folder, filename, every, quality, shorts, live, audio) gives that choice back to the defaults; `--pause` / `--resume`. `run --channels defaults …` changes the defaults later, and every channel without a choice of its own follows, also the ones already set up. Videos already downloaded are never moved or renamed.
+- A channel is named by its name, part of it, or its @name.
+
+**Other commands:**
+
+- `run --channels list`: every channel with its folder, file name, interval, when it was last looked at, which choices are its own, and whether the background check is on.
+- `run --channels check` looks at every channel now; `run --channels check "<channel>"` at one. New videos are downloaded oldest first. A premiere or a running live stream is taken once it is a finished video. Members-only videos are skipped. A download that fails is tried again at the next checks, five times at most.
+- **Older videos:** `run --channels videos "<channel>"` lists the newest 30, numbered from the newest (`--limit N`, `--search TEXT`, `--since 2026-01-01`, `--until …`, `--all`, `--shorts`, `--live`); downloaded ones are marked. Then `run --channels get "<channel>" 3 5-8` downloads by those numbers; `get` also takes video IDs or links, `--latest N`, `--search TEXT`, `--since`/`--until`, `--all`; `--list` only shows what would be downloaded, `--again` downloads one a second time. Show the list and confirm before a large `get` (`--all`, a wide date range). The listed dates are YouTube's rough ones ("3 weeks ago"), so `--since`/`--until` are approximate for older videos; `{date}` in a file name is exact.
+- `run --channels remove "<channel>"` stops following; the downloaded files stay.
+- `run --channels log` shows what the checks downloaded or could not.
+
+**The background check:** `run --channels schedule on` installs a small launchd agent on this Mac (`cloud.video-skill.channels`, in ~/Library/LaunchAgents). It wakes every 15 minutes while the Mac is awake and looks only at channels whose own interval has passed; after sleep it catches up. `schedule off` removes it (channels are kept), `schedule status` shows it. Its output is ~/Library/Logs/video-skill-channels.log. Downloads use the same defaults as single videos (H.264 + AAC MP4; with several new videos all downloads finish before any conversion). If a channel's videos need the browser sign-in, the background run may not be allowed to read it; then run `run --channels check` yourself outside the sandbox.
+
+The list of channels is personal: `channels.local.json` next to the settings, never committed. The defaults are saved under `"channels"` in `settings.local.json`.
+
 ## Reliable Download SOP (Internal)
 
 Read [the download SOP](references/internal-sop.md) before retrying a failure. Start with the current yt-dlp default clients and the existing network configuration. Do not require a provider or switch to Android merely to begin a download; the first attempt runs without the browser sign-in, which is added automatically only if that attempt needs it.
@@ -134,6 +166,7 @@ Read [the download SOP](references/internal-sop.md) before retrying a failure. S
 
 This skill should be invoked when users:
 - Request downloading YouTube videos or playlists
+- Want to follow or subscribe to a YouTube channel, have its new videos downloaded automatically, or pick older videos from a channel (see "Follow YouTube Channels")
 - Want to extract audio from YouTube videos
 - Experience yt-dlp download failures or limited format availability
 - Need help with format selection or quality options

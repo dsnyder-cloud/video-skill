@@ -1,0 +1,894 @@
+#!/usr/bin/env python3
+"""
+YouTube channel subscriptions without the YouTube website.
+
+Set a channel up once; its new videos are then downloaded into its own folder at the interval
+you choose. Older videos can be listed and picked at any time.
+
+Usage (through the launcher):
+    run --channels defaults [options]       show or choose the defaults every new channel follows (asked for once)
+    run --channels add URL [options]        set a channel up (nothing old is downloaded unless --latest N)
+    run --channels list                     the channels and their settings
+    run --channels set NAME [options]       change a channel's settings
+    run --channels remove NAME              stop following (downloaded files stay)
+    run --channels check [NAME] [--due]     look for new videos now (--due: only channels whose interval has passed)
+    run --channels videos NAME [...]        list a channel's videos, newest first, numbered
+    run --channels get NAME PICKS [...]     download older videos: numbers, ranges, IDs, links, --latest, --search, --since
+    run --channels schedule on|off|status   the background check (a launchd agent on this Mac)
+    run --channels log                      what the checks downloaded
+
+Options for defaults, add and set (a channel follows the defaults wherever it has no choice of its own):
+    --parent PATH      (defaults) the folder that holds one folder per channel; same as --folder "PATH/{channel}"
+    --name NAME        (add, set) your own name for the channel (also the {channel} in folder and file names)
+    --folder PATH      where the videos go; may contain {downloads} and {channel}
+    --filename TEXT    file name without the ending: {title} {channel} {date} {id}, or a yt-dlp template
+    --every TIME       how often to look: 30m, 2h, 1d, 1w (15 minutes at least)
+    --quality Q        best, 1080p, 720p, 480p, 360p
+    --shorts / --no-shorts, --live / --no-live     also follow Shorts / finished live streams
+    --audio / --no-audio                           save only the sound (MP3)
+    --match TEXT / --skip TEXT                     only titles with / never titles with this text (regular expression)
+    --pause / --resume                             (add, set)
+    --default FIELD                                (set) give a choice back to the defaults: folder, filename, every,
+                                                   quality, shorts, live, audio
+
+The list of channels is personal: it is kept in channels.local.json next to settings.local.json
+and is never committed.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+BASE = Path(__file__).resolve().parents[2]
+SCRIPT = Path(__file__).with_name("download_video.py")
+LABEL = "cloud.video-skill.channels"
+TICK = 900  # the background agent wakes this often; a channel's own interval decides whether it is looked at
+BASELINE = 50  # videos per tab taken as "already there" when a channel is set up
+LOOK = 15  # newest videos per tab compared at each check
+GIVE_UP = 5  # failed tries before a video is left alone
+KEEP_HISTORY = 300
+DEFAULTS = {"every": "1h", "folder": "{downloads}/{channel}", "filename": "{title}", "quality": None,
+            "shorts": False, "live": False, "audio": False}
+FIELDS = tuple(DEFAULTS)
+QUALITIES = ("best", "1080p", "720p", "480p", "360p")
+TABS = {"videos": "videos", "shorts": "shorts", "live": "streams"}
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
+VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+CHANNEL_ID = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+LOCKED = {"subscriber_only", "premium_only", "needs_auth", "private"}
+
+
+class Problem(Exception):
+    """Something to tell the person plainly; no traceback."""
+
+
+# ---------------------------------------------------------------- settings and saved state
+
+def state_file() -> Path:
+    return Path(os.environ.get("VIDEO_CHANNELS_FILE") or BASE / "channels.local.json")
+
+
+def runtime_dir() -> Path:
+    folder = Path(os.environ.get("VIDEO_CHANNELS_RUNTIME") or BASE / ".runtime")
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def local_settings_file() -> Path:
+    return Path(os.environ.get("VIDEO_SETTINGS_LOCAL") or BASE / "settings.local.json")
+
+
+def opt(chan: dict, settings: dict, field: str):
+    """A channel's own choice, else the default."""
+    return chan[field] if chan.get(field) is not None else settings["channels"].get(field)
+
+
+def load_settings() -> dict:
+    settings: dict = {}
+    for path in (BASE / "settings.json", local_settings_file()):
+        if path.exists():
+            part = json.loads(path.read_text(encoding="utf-8"))
+            channels = {**settings.get("channels", {}), **part.get("channels", {})}
+            settings.update(part)
+            settings["channels"] = channels
+    settings["channels"] = {**DEFAULTS, **settings.get("channels", {})}
+    settings.setdefault("download_folder", "~/Downloads")
+    return settings
+
+
+def downloader_args(settings: dict) -> List[str]:
+    """The same defaults the launcher gives a single download."""
+    args = []
+    node = BASE / ".runtime/env/bin/node"
+    if node.exists():
+        args += ["--js-runtimes", f"node:{node}"]
+    if settings.get("cookies_browser"):
+        args += ["--auto-cookies", settings["cookies_browser"]]
+    if settings.get("h264"):
+        args.append("--h264")
+    return args
+
+
+def use_runtime() -> None:
+    """Started by the background agent there is no launcher: put the skill's own tools first."""
+    tools = BASE / ".runtime/env/bin"
+    if tools.is_dir() and str(tools) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = f"{tools}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"
+        runtime = runtime_dir()
+        for name, sub in (("TMPDIR", "tmp"), ("XDG_CACHE_HOME", "cache")):
+            (runtime / sub).mkdir(exist_ok=True)
+            os.environ[name] = str(runtime / sub)
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+
+@contextlib.contextmanager
+def saved(write: bool = True):
+    """The channel list, read and written under a lock so a background check and a command never overwrite each other."""
+    path = state_file()
+    with open(runtime_dir() / "channels-state.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data.setdefault("channels", {})
+        yield data
+        if write:
+            temp = path.with_name(path.name + ".tmp")
+            temp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+            temp.replace(path)
+
+
+@contextlib.contextmanager
+def one_run_at_a_time(quiet: bool):
+    lock = open(runtime_dir() / "channels-run.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        if quiet:
+            raise SystemExit(0)
+        raise Problem("Another channel check or download is still running. Try again when it has finished.")
+    try:
+        yield
+    finally:
+        lock.close()
+
+
+def note(text: str) -> None:
+    """One line in the activity log (only when something happened)."""
+    with open(runtime_dir() / "channels.log", "a", encoding="utf-8") as log:
+        log.write(f"{datetime.now():%Y-%m-%d %H:%M}  {text}\n")
+
+
+# ---------------------------------------------------------------- small helpers
+
+def parse_interval(text: str) -> int:
+    """'30m', '2h', '1d', '1w' → seconds."""
+    found = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(m|min|mins|minutes?|h|hrs?|hours?|d|days?|w|weeks?)\s*", str(text).lower())
+    if not found:
+        raise Problem(f"I can't read the interval “{text}”. Write it like 30m, 2h, 1d or 1w.")
+    seconds = int(float(found.group(1)) * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[found.group(2)[0]])
+    if seconds < TICK:
+        raise Problem("The shortest interval is 15 minutes.")
+    return seconds
+
+
+def interval_words(text: str) -> str:
+    seconds = parse_interval(text)
+    for size, word in ((604800, "week"), (86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds % size == 0:
+            count = seconds // size
+            return f"every {word}" if count == 1 else f"every {count} {word}s"
+    return f"every {seconds // 60} minutes"
+
+
+def ago(stamp: Optional[float]) -> str:
+    if not stamp:
+        return "never"
+    minutes = int((time.time() - stamp) / 60)
+    if minutes < 1:
+        return "just now"
+    if minutes < 90:
+        return f"{minutes} min ago"
+    if minutes < 48 * 60:
+        return f"{minutes // 60} h ago"
+    return f"{minutes // 1440} days ago"
+
+
+def slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "channel"
+
+
+def clean_name(name: str) -> str:
+    """A channel name that is safe as a folder name."""
+    return re.sub(r"\s+", " ", re.sub(r'[/\\:*?"<>|]', " ", name)).strip(" .") or "Channel"
+
+
+def name_template(filename: str, channel: str) -> Optional[str]:
+    """The person's file name ({title} {channel} {date} {id}) as a yt-dlp template; None for the plain title."""
+    filename = (filename or "{title}").strip()
+    for ending in (".%(ext)s", ".mp4", ".mkv", ".webm"):
+        if filename.lower().endswith(ending):
+            filename = filename[: -len(ending)]
+    if filename == "{title}":
+        return None  # the downloader's own naming, with its "Title [ID]" rule for two videos of one title
+    if "%(" not in filename:
+        filename = filename.replace("%", "%%")
+    unknown = set(re.findall(r"\{(\w+)\}", filename)) - {"title", "channel", "date", "id"}
+    if unknown:
+        raise Problem(f"I don't know {{{sorted(unknown)[0]}}} in a file name. Use {{title}}, {{channel}}, {{date}} or {{id}}.")
+    filename = (filename.replace("{title}", "%(title)s").replace("{id}", "%(id)s")
+                .replace("{date}", "%(upload_date>%Y-%m-%d)s").replace("{channel}", clean_name(channel).replace("%", "%%")))
+    if "/" in filename:
+        raise Problem("A file name can't contain “/”. Put folders in --folder.")
+    return filename + ".%(ext)s"
+
+
+def folder_of(chan: dict, settings: dict) -> Path:
+    text = opt(chan, settings, "folder")
+    text = text.replace("{downloads}", settings["download_folder"]).replace("{channel}", clean_name(chan["name"]))
+    return Path(text).expanduser()
+
+
+def find(data: dict, wanted: str) -> Tuple[str, dict]:
+    channels = data["channels"]
+    key = wanted.strip().lower()
+    exact = [k for k, c in channels.items() if key in
+             (k, c["name"].lower(), (c.get("handle") or "").lower(), (c.get("handle") or "").lower().lstrip("@"), c["channel_id"].lower())]
+    close = exact or [k for k, c in channels.items() if k.startswith(slug(key)) or key in c["name"].lower()]
+    if len(close) == 1:
+        return close[0], channels[close[0]]
+    if not close:
+        raise Problem(f"No channel called “{wanted}” is set up. See them with: run --channels list")
+    raise Problem(f"“{wanted}” fits more than one channel: " + ", ".join(channels[k]["name"] for k in close))
+
+
+# ---------------------------------------------------------------- reading YouTube
+
+def channel_address(text: str) -> str:
+    """Any way of naming a channel (link, @handle, channel ID, one of its videos) → the channel's address."""
+    text = text.strip()
+    if text.startswith("@") and "/" not in text:
+        return f"https://www.youtube.com/{text}"
+    if CHANNEL_ID.match(text):
+        return f"https://www.youtube.com/channel/{text}"
+    if "://" not in text:
+        text = "https://" + text
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").lower()
+    if host not in YOUTUBE_HOSTS:
+        raise Problem("Channels can be followed on YouTube only. Give a YouTube channel link, an @name or one of its videos.")
+    parts = [part for part in parsed.path.split("/") if part]
+    if parts and parts[0].startswith("@"):
+        return f"https://www.youtube.com/{parts[0]}"
+    if len(parts) >= 2 and parts[0] in ("channel", "c", "user"):
+        return f"https://www.youtube.com/{parts[0]}/{parts[1]}"
+    video = None
+    if host == "youtu.be" and parts:
+        video = parts[0]
+    elif parts and parts[0] == "watch":
+        video = (parse_qs(parsed.query).get("v") or [None])[0]
+    elif len(parts) >= 2 and parts[0] in ("shorts", "live", "embed"):
+        video = parts[1]
+    if video and VIDEO_ID.match(video):
+        node = BASE / ".runtime/env/bin/node"
+        result = subprocess.run(["yt-dlp", *(["--js-runtimes", f"node:{node}"] if node.exists() else []),
+                                 "--no-playlist", "--skip-download", "--print", "channel_url",
+                                 f"https://www.youtube.com/watch?v={video}"], capture_output=True, text=True)
+        found = result.stdout.strip().splitlines()
+        if result.returncode == 0 and found and found[-1].startswith("https://"):
+            return found[-1]
+        raise Problem("I couldn't find that video's channel. Give the channel's own link or @name.")
+    raise Problem("That link is not a channel. Give a YouTube channel link, an @name or one of its videos.")
+
+
+def listing(address: str, tab: str, limit: Optional[int]) -> Tuple[dict, List[dict]]:
+    """A channel tab's videos, newest first, without opening each video (about a second per 100)."""
+    cmd = ["yt-dlp", "--flat-playlist", "--extractor-args", "youtubetab:approximate_date", "-J"]
+    if limit:
+        cmd += ["--playlist-end", str(limit)]
+    result = subprocess.run(cmd + [f"{address}/{TABS[tab]}"], capture_output=True, text=True)
+    if result.returncode != 0:
+        error = (result.stderr.strip().splitlines() or ["yt-dlp failed"])[-1]
+        if "does not have a" in error and "tab" in error:
+            return {}, []
+        raise Problem(f"YouTube would not list the channel: {error}")
+    info = json.loads(result.stdout)
+    entries = [{"id": e["id"], "title": e.get("title") or e["id"], "duration": e.get("duration"),
+                "timestamp": e.get("timestamp"), "live_status": e.get("live_status"),
+                "availability": e.get("availability"), "tab": tab}
+               for e in info.get("entries") or [] if e and VIDEO_ID.match(e.get("id") or "")]
+    return info, entries
+
+
+def tabs_of(chan: dict, settings: dict) -> List[str]:
+    return ["videos"] + [tab for tab in ("shorts", "live") if opt(chan, settings, tab)]
+
+
+def wanted(entry: dict, chan: dict) -> bool:
+    title = entry["title"]
+    if chan.get("match") and not re.search(chan["match"], title, re.I):
+        return False
+    return not (chan.get("skip") and re.search(chan["skip"], title, re.I))
+
+
+# ---------------------------------------------------------------- downloading
+
+def load_downloader():
+    spec = importlib.util.spec_from_file_location("download_video", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(SCRIPT.parent))
+    spec.loader.exec_module(module)
+    return module
+
+
+def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, bool, List[Path]]]:
+    """Download the entries in order. Every download finishes before any conversion starts."""
+    folder = folder_of(chan, settings)
+    args = downloader_args(settings) + ["-o", str(folder)]
+    template = name_template(opt(chan, settings, "filename"), chan["name"])
+    if template:
+        args += ["--output-template", template]
+    audio = opt(chan, settings, "audio")
+    if audio:
+        args.append("--audio-only")
+    elif opt(chan, settings, "quality"):
+        args += ["--quality", opt(chan, settings, "quality")]
+    later = "--h264" in args and not audio and len(entries) > 1
+    if later:
+        args.append("--no-convert")
+    results = []
+    for number, entry in enumerate(entries, 1):
+        print(f"\n=== {chan['name']} {number}/{len(entries)}: {entry['title']}", flush=True)
+        with tempfile.NamedTemporaryFile("r", suffix=".txt", encoding="utf-8") as record:
+            env = dict(os.environ, VIDEO_RESULT_FILE=record.name)
+            code = subprocess.run([sys.executable, "-B", str(SCRIPT), f"https://www.youtube.com/watch?v={entry['id']}", *args],
+                                  env=env).returncode
+            files = [Path(line.strip()) for line in record.read().splitlines() if line.strip()]
+        results.append((entry, code == 0, files))
+    if later:
+        downloader = load_downloader()
+        for _, _, files in results:
+            for index, path in enumerate(files):
+                if downloader.needs_h264(path):
+                    print(f"\n=== Convert: {path.name}", flush=True)
+                    files[index] = downloader.ensure_h264(path)
+    return results
+
+
+def record(key: str, results, counted_as_new: bool) -> Tuple[int, int]:
+    """Write what happened to each video into the saved list; returns (downloaded, failed)."""
+    good = bad = 0
+    with saved() as data:
+        chan = data["channels"].get(key)
+        if chan is None:
+            return 0, 0
+        for entry, ok, files in results:
+            if ok:
+                good += 1
+                chan["failed"].pop(entry["id"], None)
+                if entry["id"] not in chan["seen"]:
+                    chan["seen"].append(entry["id"])
+                chan["downloaded"].append({"id": entry["id"], "title": entry["title"], "at": int(time.time()),
+                                           "file": str(files[0]) if files else None})
+                note(f"{chan['name']}: {'new video' if counted_as_new else 'downloaded'} “{entry['title']}”"
+                     + (f" → {files[0]}" if files else ""))
+            else:
+                bad += 1
+                tries = chan["failed"].get(entry["id"], 0) + 1
+                chan["failed"][entry["id"]] = tries
+                if counted_as_new and tries >= GIVE_UP:
+                    chan["seen"].append(entry["id"])
+                    chan["failed"].pop(entry["id"])
+                    note(f"{chan['name']}: gave up on “{entry['title']}” ({entry['id']}) after {tries} tries")
+                else:
+                    note(f"{chan['name']}: could not download “{entry['title']}” ({entry['id']})"
+                         + (f", try {tries} of {GIVE_UP}" if counted_as_new else ""))
+        chan["downloaded"] = chan["downloaded"][-KEEP_HISTORY:]
+    return good, bad
+
+
+def check_channel(key: str, settings: dict) -> Tuple[int, int]:
+    with saved(write=False) as data:
+        chan = json.loads(json.dumps(data["channels"][key]))
+    seen, fresh, skipped = set(chan["seen"]), [], []
+    for tab in tabs_of(chan, settings):
+        _, entries = listing(chan["address"], tab, LOOK)
+        for entry in entries:
+            if entry["id"] in seen or entry["live_status"] in ("is_upcoming", "is_live"):
+                continue  # premieres and running streams are taken once they are finished videos
+            seen.add(entry["id"])
+            if entry["availability"] in LOCKED or not wanted(entry, chan):
+                skipped.append(entry["id"])
+            else:
+                fresh.append(entry)
+    fresh.reverse()  # oldest first, so files appear in the order they were published
+    results = fetch(fresh, chan, settings) if fresh else []
+    good, bad = record(key, results, counted_as_new=True)
+    with saved() as data:
+        if key in data["channels"]:
+            now = data["channels"][key]
+            now["seen"] += [video for video in skipped if video not in now["seen"]]
+            now["last_check"] = int(time.time())
+    return good, bad
+
+
+# ---------------------------------------------------------------- commands
+
+def apply_options(chan: dict, args) -> List[str]:
+    """Copy the options into a channel (or into the defaults); returns what changed, in words."""
+    said = []
+    if getattr(args, "name", None):
+        chan["name"] = clean_name(args.name)
+        said.append(f"name “{chan['name']}”")
+    if getattr(args, "parent", None):
+        args.folder = args.parent.rstrip("/") + "/{channel}"
+    if args.folder is not None:
+        chan["folder"] = args.folder or None
+        said.append(f"folder {args.folder}" if args.folder else "folder")
+    if args.filename is not None:
+        name_template(args.filename or "{title}", chan.get("name", "x"))  # refuse a bad one now, not at the next check
+        chan["filename"] = args.filename or None
+        said.append(f"file name {args.filename}" if args.filename else "file name")
+    if args.every:
+        parse_interval(args.every)
+        chan["every"] = args.every.strip().lower()
+        said.append(interval_words(chan["every"]))
+    if args.quality:
+        chan["quality"] = args.quality
+        said.append(f"quality {args.quality}")
+    for field in ("shorts", "live", "audio"):
+        value = getattr(args, field)
+        if value is not None:
+            chan[field] = value
+            said.append(f"{field} {'on' if value else 'off'}")
+    for field in ("match", "skip"):
+        value = getattr(args, field, None)
+        if value is not None:
+            if value:
+                try:
+                    re.compile(value)
+                except re.error as error:
+                    raise Problem(f"--{field} is not a valid pattern: {error}")
+            chan[field] = value or None
+            said.append(f"{field} “{value}”" if value else f"no {field}")
+    if getattr(args, "pause", None) is not None:
+        chan["paused"] = args.pause
+        said.append("paused" if args.pause else "following again")
+    for field in getattr(args, "default", None) or []:
+        chan[field] = None
+        said.append(f"{field} follows the defaults")
+    return said
+
+
+def describe(chan: dict, settings: dict) -> str:
+    every = opt(chan, settings, "every")
+    extras = [word for word, field in (("Shorts", "shorts"), ("live streams", "live"), ("sound only", "audio"))
+              if opt(chan, settings, field)]
+    own = [field for field in FIELDS if chan.get(field) is not None]
+    lines = [f"{chan['name']}" + ("  (paused)" if chan.get("paused") else ""),
+             f"    Channel:   {chan.get('handle') or chan['channel_id']}  {chan['address']}",
+             f"    Folder:    {folder_of(chan, settings)}",
+             f"    File name: {opt(chan, settings, 'filename')}",
+             f"    Checked:   {interval_words(every)}, last {ago(chan.get('last_check'))}",
+             f"    Quality:   {opt(chan, settings, 'quality') or 'best'}" + (f"; also {', '.join(extras)}" if extras else ""),
+             "    Its own choices: " + (", ".join(own) if own else "none, it follows the defaults")]
+    if chan.get("match") or chan.get("skip"):
+        lines.append("    Titles:    " + "; ".join(f"{word} “{chan[field]}”" for field, word in (("match", "only with"), ("skip", "never with"))
+                                                   if chan.get(field)))
+    lines.append(f"    Downloaded: {len(chan['downloaded'])}" + (f"; waiting to retry: {len(chan['failed'])}" if chan["failed"] else ""))
+    return "\n".join(lines)
+
+
+ASK_FIRST = """The defaults for channels have not been chosen yet. Ask the person these once, then save the answers:
+  1. Parent folder: where should channels go? Each channel gets its own folder inside it.
+     (Standard: a folder per channel inside the downloads folder, {downloads}.)
+  2. File names: {title} (standard), or with the date or channel, e.g. "{date} {title}" or "{channel} - {title}".
+     Pieces: {title} {channel} {date} {id}.
+  3. How often to look for new videos: e.g. 30m, 1h (standard), 6h, 1d.
+  4. Quality: best (standard), 1080p, 720p, 480p, 360p.
+  5. Also Shorts? Also finished live streams? (Standard: neither.)
+Save them with, for example:
+  run --channels defaults --parent "~/Movies/YouTube" --filename "{date} {title}" --every 1h --quality best --no-shorts --no-live
+or keep every standard choice with:  run --channels defaults --standard
+Then run the add command again. A single channel can still differ: give the same options to add or set."""
+
+
+def defaults_text(settings: dict) -> str:
+    d = settings["channels"]
+    extras = [word for word, field in (("Shorts", "shorts"), ("finished live streams", "live"), ("sound only", "audio")) if d.get(field)]
+    return "\n".join([
+        "Defaults for channels" + ("" if d.get("chosen") else "  (standard; not chosen yet)"),
+        f"    Folder:    {d['folder']}".replace("{downloads}", settings["download_folder"]),
+        f"    File name: {d['filename']}",
+        f"    Checked:   {interval_words(d['every'])}",
+        f"    Quality:   {d.get('quality') or 'best'}" + (f"; also {', '.join(extras)}" if extras else "")])
+
+
+def cmd_defaults(args, settings) -> int:
+    chosen: dict = {}
+    said = apply_options(chosen, args)
+    if not said and not args.standard:
+        print(defaults_text(settings))
+        if not settings["channels"].get("chosen"):
+            print("\n" + ASK_FIRST)
+        return 0
+    if "{channel}" not in (chosen.get("folder") or "{channel}"):
+        print("Note: without {channel} in the folder, every channel's videos go into that one folder.")
+    path = local_settings_file()
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    data["channels"] = {**data.get("channels", {}), **{k: v for k, v in chosen.items() if v is not None}, "chosen": True}
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    temp.replace(path)
+    print(defaults_text(load_settings()))
+    print("Saved. Channels without a choice of their own follow these, also the ones already set up.")
+    return 0
+
+
+def cmd_add(args, settings) -> int:
+    if not settings["channels"].get("chosen"):
+        print(ASK_FIRST)
+        return 4
+    address = channel_address(args.channel)
+    info, entries = listing(address, "videos", BASELINE)
+    if not info.get("channel_id"):
+        raise Problem("I couldn't read that channel. Check the link.")
+    chan = {"name": clean_name(info.get("channel") or info.get("uploader") or info["channel_id"]),
+            "channel_id": info["channel_id"], "handle": info.get("uploader_id"),
+            "address": f"https://www.youtube.com/channel/{info['channel_id']}",
+            "added": int(time.time()), "last_check": int(time.time()), "seen": [], "failed": {}, "downloaded": []}
+    apply_options(chan, args)
+    for tab in tabs_of(chan, settings)[1:]:
+        entries += listing(chan["address"], tab, BASELINE)[1]
+    chan["seen"] = [entry["id"] for entry in entries]
+    with saved() as data:
+        for other in data["channels"].values():
+            if other["channel_id"] == chan["channel_id"]:
+                raise Problem(f"{other['name']} is already set up. Change it with: run --channels set \"{other['name']}\" …")
+        key = slug(chan["name"])
+        while key in data["channels"]:
+            key += "-2"
+        data["channels"][key] = chan
+    print(f"Following {chan['name']}. New videos go to {folder_of(chan, settings)}, checked {interval_words(opt(chan, settings, 'every'))}.")
+    status = schedule_state()
+    if status != "on":
+        print("The background check is off: turn it on with `run --channels schedule on`, or new videos only arrive when you run a check.")
+    if args.latest:
+        newest = [entry for entry in entries if entry["tab"] == "videos" and wanted(entry, chan)][: args.latest]
+        newest.reverse()
+        with one_run_at_a_time(quiet=False):
+            good, bad = record(key, fetch(newest, chan, settings), counted_as_new=False)
+        print(f"\nDownloaded {good} of its newest videos" + (f"; {bad} failed" if bad else "") + ".")
+        return 1 if bad else 0
+    print("Nothing old was downloaded. For older videos: run --channels videos / get.")
+    return 0
+
+
+def cmd_list(args, settings) -> int:
+    with saved(write=False) as data:
+        channels = list(data["channels"].values())
+    if not channels:
+        print("No channels are set up. Add one with: run --channels add <channel link or @name>")
+        return 0
+    print("\n\n".join(describe(chan, settings) for chan in sorted(channels, key=lambda c: c["name"].lower())))
+    print(f"\nBackground check: {schedule_state()}")
+    return 0
+
+
+def cmd_set(args, settings) -> int:
+    with saved() as data:
+        key, chan = find(data, args.channel)
+        before = set(tabs_of(chan, settings))
+        said = apply_options(chan, args)
+        if not said:
+            raise Problem("Nothing to change. Give an option such as --every 2h, --folder PATH or --filename \"{date} {title}\".")
+        added_tabs = [tab for tab in tabs_of(chan, settings) if tab not in before]
+        address, summary = chan["address"], describe(chan, settings)
+    for tab in added_tabs:  # what is there today is not "new"
+        ids = [entry["id"] for entry in listing(address, tab, BASELINE)[1]]
+        with saved() as data:
+            now = data["channels"][key]
+            now["seen"] += [video for video in ids if video not in now["seen"]]
+    print("Changed: " + ", ".join(said) + ".")
+    if "folder" in said or any(word.startswith("name") for word in said):
+        print("Videos already downloaded stay where they are.")
+    print(summary)
+    return 0
+
+
+def cmd_remove(args, settings) -> int:
+    with saved() as data:
+        key, chan = find(data, args.channel)
+        del data["channels"][key]
+    print(f"Stopped following {chan['name']}. Its downloaded videos stay in {folder_of(chan, settings)}.")
+    return 0
+
+
+def cmd_check(args, settings) -> int:
+    with saved(write=False) as data:
+        if args.channel:
+            keys = [find(data, args.channel)[0]]
+        else:
+            keys = [k for k, c in data["channels"].items() if not c.get("paused")]
+        if args.due:
+            now = time.time()
+            keys = [k for k in keys if now - (data["channels"][k].get("last_check") or 0)
+                    >= parse_interval(opt(data["channels"][k], settings, "every")) - 60]
+        names = {k: data["channels"][k]["name"] for k in keys}
+    if not keys:
+        if not args.due:
+            print("No channels to check.")
+        return 0
+    total_good = total_bad = 0
+    with one_run_at_a_time(quiet=args.due):
+        for key in keys:
+            try:
+                good, bad = check_channel(key, settings)
+            except Problem as problem:
+                print(f"✗ {names[key]}: {problem}")
+                note(f"{names[key]}: {problem}")
+                total_bad += 1
+                continue
+            total_good, total_bad = total_good + good, total_bad + bad
+            if not args.due or good or bad:
+                print(f"{names[key]}: " + (f"{good} new video(s) downloaded" if good else "nothing new")
+                      + (f", {bad} failed (will be tried again)" if bad else ""), flush=True)
+    return 1 if total_bad else 0
+
+
+def when(entry: dict) -> str:
+    return datetime.fromtimestamp(entry["timestamp"], timezone.utc).strftime("%Y-%m-%d") if entry.get("timestamp") else "          "
+
+
+def length(entry: dict) -> str:
+    seconds = int(entry.get("duration") or 0)
+    if not seconds:
+        return ""
+    hours, rest = divmod(seconds, 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+def day(text: str) -> float:
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        raise Problem(f"Write dates as year-month-day, like 2026-03-01 (got “{text}”).")
+
+
+def choose(entries: List[dict], args) -> List[dict]:
+    """The videos a videos/get command means, newest first. Numbers count from the newest (1)."""
+    chosen, by_id = [], {entry["id"]: entry for entry in entries}
+    for pick in getattr(args, "picks", None) or []:
+        span = re.fullmatch(r"(\d+)(?:-(\d+))?", pick)
+        if span and not VIDEO_ID.match(pick):
+            first, last = int(span.group(1)), int(span.group(2) or span.group(1))
+            if not 1 <= first <= last <= len(entries):
+                raise Problem(f"There is no video number {pick}; the list has {len(entries)}.")
+            chosen += entries[first - 1:last]
+            continue
+        video = pick
+        if "/" in pick or "." in pick:
+            parsed = urlparse(pick if "://" in pick else "https://" + pick)
+            parts = [part for part in parsed.path.split("/") if part]
+            video = (parse_qs(parsed.query).get("v") or [parts[-1] if parts else ""])[0]
+        if not VIDEO_ID.match(video):
+            raise Problem(f"“{pick}” is not a number, a range like 3-7, a video ID or a video link.")
+        chosen.append(by_id.get(video) or {"id": video, "title": video, "tab": "videos"})
+    filtered = entries
+    if args.search:
+        words = args.search.lower().split()
+        filtered = [e for e in filtered if all(word in e["title"].lower() for word in words)]
+    if args.since:
+        filtered = [e for e in filtered if e.get("timestamp") and e["timestamp"] >= day(args.since)]
+    if args.until:
+        filtered = [e for e in filtered if e.get("timestamp") and e["timestamp"] < day(args.until) + 86400]
+    if args.latest:
+        chosen += filtered[: args.latest]  # the newest N (of those that fit the search and dates, if any)
+    elif args.search or args.since or args.until or getattr(args, "all", False):
+        chosen += filtered
+    unique, had = [], set()
+    for entry in chosen:
+        if entry["id"] not in had:
+            had.add(entry["id"])
+            unique.append(entry)
+    place = {entry["id"]: number for number, entry in enumerate(entries)}
+    return sorted(unique, key=lambda entry: place.get(entry["id"], -1))  # newest first, whatever order they were named in
+
+
+def entries_for(chan: dict, args) -> List[dict]:
+    tab = "shorts" if args.shorts else "live" if args.live else "videos"
+    numbers = [int(n) for pick in getattr(args, "picks", None) or [] for n in re.findall(r"\d+", pick)
+               if re.fullmatch(r"\d+(?:-\d+)?", pick)]
+    whole = args.search or args.since or args.until or getattr(args, "all", False)
+    limit = None if whole else max(numbers + [args.latest or 0, getattr(args, "limit", 0) or 0]) or None
+    if limit is None and not whole and not numbers:
+        limit = 1  # only IDs or links were given: one quick look is enough to confirm the channel answers
+    return listing(chan["address"], tab, limit)[1]
+
+
+def cmd_videos(args, settings) -> int:
+    with saved(write=False) as data:
+        _, chan = find(data, args.channel)
+    if not (args.search or args.since or args.until or args.all or args.latest):
+        args.limit = args.limit or 30
+    entries = entries_for(chan, args)
+    shown = choose(entries, args) if (args.search or args.since or args.until or args.latest) else entries
+    got = {item["id"] for item in chan["downloaded"]}
+    position = {entry["id"]: number for number, entry in enumerate(entries, 1)}
+    print(f"{chan['name']}: {len(shown)} video(s), newest first. Dates are YouTube's rough ones (“3 weeks ago”).")
+    for entry in shown:
+        print(f"{position[entry['id']]:5d}. {when(entry)}  {length(entry):>8}  {entry['title']}  [{entry['id']}]"
+              + ("  ✓ downloaded" if entry["id"] in got else ""))
+    if not shown:
+        print("  (none)")
+    return 0
+
+
+def cmd_get(args, settings) -> int:
+    with saved(write=False) as data:
+        key, chan = find(data, args.channel)
+    if not (args.picks or args.search or args.since or args.until or args.all or args.latest):
+        raise Problem("Say which videos: numbers from `run --channels videos` (3, 5-8), video IDs or links, "
+                      "--latest N, --search TEXT, --since DATE, --until DATE or --all.")
+    chosen = choose(entries_for(chan, args), args)
+    got = {item["id"] for item in chan["downloaded"]}
+    todo = [entry for entry in chosen if args.again or entry["id"] not in got]
+    todo.reverse()  # oldest first
+    print(f"{chan['name']}: {len(chosen)} video(s) chosen" + (f", {len(chosen) - len(todo)} already downloaded" if len(todo) < len(chosen) else "") + ".")
+    for entry in todo:
+        print(f"  {when(entry)}  {length(entry):>8}  {entry['title']}  [{entry['id']}]")
+    if args.list or not todo:
+        return 0
+    with one_run_at_a_time(quiet=False):
+        good, bad = record(key, fetch(todo, chan, settings), counted_as_new=False)
+    print(f"\nDone: {good} of {len(todo)} downloaded to {folder_of(chan, settings)}" + (f"; {bad} failed" if bad else "") + ".")
+    return 1 if bad else 0
+
+
+def cmd_log(args, settings) -> int:
+    path = runtime_dir() / "channels.log"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    print("\n".join(lines[-args.lines:]) if lines else "Nothing has been downloaded by a check yet.")
+    return 0
+
+
+# ---------------------------------------------------------------- the background check (launchd)
+
+def agent_file() -> Path:
+    return Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+
+
+def schedule_state() -> str:
+    if os.environ.get("VIDEO_CHANNELS_FILE"):
+        return "off (test list)"
+    if not agent_file().exists():
+        return "off"
+    loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], capture_output=True, text=True)
+    return "on" if loaded.returncode == 0 else "installed but not running (run: run --channels schedule on)"
+
+
+def cmd_schedule(args, settings) -> int:
+    domain, path = f"gui/{os.getuid()}", agent_file()
+    if args.action == "status":
+        print(f"Background check: {schedule_state()}")
+        if path.exists():
+            print(f"  It wakes every {TICK // 60} minutes and looks only at channels whose own interval has passed.")
+            print(f"  Its output: {Path.home() / 'Library/Logs/video-skill-channels.log'}")
+        return 0
+    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    if args.action == "off":
+        path.unlink(missing_ok=True)
+        print("Background check is off. Channels are kept; `run --channels check` still looks when you ask.")
+        return 0
+    python = BASE / ".runtime/env/bin/python3"
+    plist = {
+        "Label": LABEL,
+        "ProgramArguments": [str(python.resolve() if python.exists() else Path(sys.executable).resolve()), "-B",
+                             str(Path(__file__).resolve()), "check", "--due"],
+        "EnvironmentVariables": {"PATH": f"{BASE / '.runtime/env/bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+                                 "TMPDIR": str(runtime_dir() / "tmp"), "XDG_CACHE_HOME": str(runtime_dir() / "cache"),
+                                 "PYTHONDONTWRITEBYTECODE": "1"},
+        "StartInterval": TICK,
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "StandardOutPath": str(Path.home() / "Library/Logs/video-skill-channels.log"),
+        "StandardErrorPath": str(Path.home() / "Library/Logs/video-skill-channels.log"),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        plistlib.dump(plist, handle)
+    started = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
+    if started.returncode != 0:
+        raise Problem(f"macOS would not start the background check: {started.stderr.strip() or started.stdout.strip()}")
+    print(f"Background check is on: it wakes every {TICK // 60} minutes while this Mac is awake and downloads "
+          "new videos from each channel at that channel's own interval.")
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="run --channels", description="Follow YouTube channels: new videos are downloaded by themselves.")
+    for flag in ("--js-runtimes", "--auto-cookies"):  # given by the launcher; the settings are read here instead
+        parser.add_argument(flag, help=argparse.SUPPRESS)
+    parser.add_argument("--h264", action="store_true", help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    options = argparse.ArgumentParser(add_help=False)
+    options.add_argument("--folder")
+    options.add_argument("--filename")
+    options.add_argument("--every")
+    options.add_argument("--quality", choices=QUALITIES)
+    for field in ("shorts", "live", "audio"):
+        options.add_argument(f"--{field}", action=argparse.BooleanOptionalAction, default=None)
+    own = argparse.ArgumentParser(add_help=False)
+    own.add_argument("--name")
+    own.add_argument("--match")
+    own.add_argument("--skip")
+    own.add_argument("--pause", dest="pause", action="store_true", default=None)
+    own.add_argument("--resume", dest="pause", action="store_false")
+
+    picking = argparse.ArgumentParser(add_help=False)
+    picking.add_argument("--latest", type=int)
+    picking.add_argument("--search")
+    picking.add_argument("--since")
+    picking.add_argument("--until")
+    picking.add_argument("--all", action="store_true")
+    picking.add_argument("--shorts", action="store_true")
+    picking.add_argument("--live", action="store_true")
+
+    defaults = commands.add_parser("defaults", parents=[options])
+    defaults.add_argument("--parent")
+    defaults.add_argument("--standard", action="store_true", help="keep every standard choice")
+    add = commands.add_parser("add", parents=[options, own])
+    add.add_argument("channel")
+    add.add_argument("--latest", type=int, help="also download its newest N videos now")
+    commands.add_parser("list")
+    change = commands.add_parser("set", parents=[options, own])
+    change.add_argument("channel")
+    change.add_argument("--default", action="append", choices=FIELDS, help="give this choice back to the defaults")
+    commands.add_parser("remove").add_argument("channel")
+    check = commands.add_parser("check")
+    check.add_argument("channel", nargs="?")
+    check.add_argument("--due", action="store_true")
+    videos = commands.add_parser("videos", parents=[picking])
+    videos.add_argument("channel")
+    videos.add_argument("--limit", type=int)
+    get = commands.add_parser("get", parents=[picking])
+    get.add_argument("channel")
+    get.add_argument("picks", nargs="*")
+    get.add_argument("--list", action="store_true", help="only show what would be downloaded")
+    get.add_argument("--again", action="store_true", help="download even if it was downloaded before")
+    commands.add_parser("schedule").add_argument("action", choices=("on", "off", "status"))
+    commands.add_parser("log").add_argument("--lines", type=int, default=30)
+    return parser
+
+
+COMMANDS = {"defaults": cmd_defaults, "add": cmd_add, "list": cmd_list, "set": cmd_set, "remove": cmd_remove, "check": cmd_check,
+            "videos": cmd_videos, "get": cmd_get, "schedule": cmd_schedule, "log": cmd_log}
+
+
+def main(argv: List[str]) -> int:
+    args = build_parser().parse_args(argv)
+    use_runtime()
+    try:
+        return COMMANDS[args.command](args, load_settings())
+    except Problem as problem:
+        print(f"✗ {problem}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

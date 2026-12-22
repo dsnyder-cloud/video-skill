@@ -1023,10 +1023,14 @@ def download_video(
         when yt-dlp finds the title's file already there, download again as "Title [ID].ext"."""
         outcome = run_yt_dlp(run_cmd, hide_cookie_logs=hide_cookie_logs)
         text = outcome.stdout or ""
-        if (outcome.returncode == 0 and not output_template and not allow_playlist
+        current = run_cmd[run_cmd.index("-o") + 1] if "-o" in run_cmd else ""
+        own_name = bool(output_template) and current.endswith(".%(ext)s") and "%(id)s" not in current
+        if (outcome.returncode == 0 and (not output_template or own_name) and not allow_playlist
                 and "has already been downloaded" in text and "-o" in run_cmd):
             renamed = run_cmd[:]
-            renamed[renamed.index("-o") + 1] = str(output_root / "%(title)s [%(id)s].%(ext)s")
+            # With a name of the person's own (channels), the ID goes at its end the same way.
+            renamed[renamed.index("-o") + 1] = (current[: -len(".%(ext)s")] + " [%(id)s].%(ext)s" if own_name
+                                                else str(output_root / "%(title)s [%(id)s].%(ext)s"))
             print("\nA file with this title is already there; saving this video as \"Title [ID]\".", flush=True)
             outcome = run_yt_dlp(renamed, hide_cookie_logs=hide_cookie_logs)
         return outcome

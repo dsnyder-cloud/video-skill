@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Channel subscriptions (no network: YouTube's listing and the downloads are stand-ins)."""
+
+import argparse
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location("channels", Path(__file__).parents[1] / "scripts/channels.py")
+channels = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(channels)
+
+CHANNEL = "UC" + "a" * 22
+
+
+def video(number: int, title: str = None, **more) -> dict:
+    return {"id": f"video{number:06d}", "title": title or f"Video {number}", "duration": 60 + number,
+            "timestamp": 1_700_000_000 + number * 86400, "live_status": None, "availability": None, "tab": "videos", **more}
+
+
+class Words(unittest.TestCase):
+    def test_intervals(self):
+        self.assertEqual(channels.parse_interval("30m"), 1800)
+        self.assertEqual(channels.parse_interval("2 hours"), 7200)
+        self.assertEqual(channels.parse_interval("1d"), 86400)
+        self.assertEqual(channels.parse_interval("1w"), 604800)
+        self.assertEqual(channels.interval_words("1h"), "every hour")
+        self.assertEqual(channels.interval_words("90m"), "every 90 minutes")
+        for bad in ("5m", "soon", "2"):
+            with self.assertRaises(channels.Problem):
+                channels.parse_interval(bad)
+
+    def test_file_names(self):
+        self.assertIsNone(channels.name_template("{title}", "Some Channel"))
+        self.assertIsNone(channels.name_template("{title}.mp4", "Some Channel"))
+        self.assertEqual(channels.name_template("{date} {title} [{id}]", "x"),
+                         "%(upload_date>%Y-%m-%d)s %(title)s [%(id)s].%(ext)s")
+        self.assertEqual(channels.name_template("{channel} - {title}", "A/B: 100%"), "A B 100%% - %(title)s.%(ext)s")
+        self.assertEqual(channels.name_template("%(uploader)s %(title)s", "x"), "%(uploader)s %(title)s.%(ext)s")
+        for bad in ("{season} {title}", "{channel}/{title}"):
+            with self.assertRaises(channels.Problem):
+                channels.name_template(bad, "x")
+
+    def test_channel_addresses(self):
+        for text, address in (
+            ("@some.name", "https://www.youtube.com/@some.name"),
+            ("https://www.youtube.com/@some.name/videos", "https://www.youtube.com/@some.name"),
+            ("youtube.com/@some.name/shorts?x=1", "https://www.youtube.com/@some.name"),
+            (CHANNEL, f"https://www.youtube.com/channel/{CHANNEL}"),
+            (f"https://m.youtube.com/channel/{CHANNEL}/featured", f"https://www.youtube.com/channel/{CHANNEL}"),
+            ("https://www.youtube.com/c/OldName", "https://www.youtube.com/c/OldName"),
+        ):
+            self.assertEqual(channels.channel_address(text), address, text)
+        for bad in ("https://vimeo.com/@x", "https://www.youtube.com/", "https://www.youtube.com/playlist?list=PL1",
+                    "https://www.youtube.com.evil.example/@x"):
+            with self.assertRaises(channels.Problem):
+                channels.channel_address(bad)
+
+
+class Subscriptions(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.env = patch.dict(os.environ, {"VIDEO_CHANNELS_FILE": str(root / "channels.json"),
+                                           "VIDEO_CHANNELS_RUNTIME": str(root / "runtime"),
+                                           "VIDEO_SETTINGS_LOCAL": str(root / "settings.local.json")})
+        self.env.start()
+        self.settings = {"download_folder": str(root / "Downloads"), "channels": dict(channels.DEFAULTS, chosen=True)}
+        self.online = [video(n) for n in (3, 2, 1)]  # newest first, as YouTube lists them
+        self.fetched = []
+        self.failing = set()
+        patches = [
+            patch.object(channels, "listing", self.listing),
+            patch.object(channels, "fetch", self.fetch),
+            patch.object(channels, "load_settings", lambda: self.settings),
+            patch.object(channels, "use_runtime", lambda: None),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        self.addCleanup(self.env.stop)
+        self.addCleanup(self.temp.cleanup)
+
+    def listing(self, address, tab, limit):
+        entries = [dict(e, tab=tab) for e in self.online] if tab == "videos" else []
+        return {"channel_id": CHANNEL, "channel": "Some Channel", "uploader_id": "@some"}, entries[:limit]
+
+    def fetch(self, entries, chan, settings):
+        self.fetched.append([e["id"] for e in entries])
+        return [(e, e["id"] not in self.failing, [Path(f"/x/{e['title']}.mp4")] if e["id"] not in self.failing else []) for e in entries]
+
+    def run_cmd(self, *argv) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.code = channels.main(list(argv))
+        return out.getvalue()
+
+    def chan(self) -> dict:
+        return json.loads(Path(os.environ["VIDEO_CHANNELS_FILE"]).read_text())["channels"]["some-channel"]
+
+    def test_add_downloads_nothing_old(self):
+        text = self.run_cmd("add", "@some", "--every", "2h")
+        self.assertIn("Following Some Channel", text)
+        self.assertIn("every 2 hours", text)
+        self.assertEqual(self.fetched, [])
+        self.assertEqual(len(self.chan()["seen"]), 3)
+        self.assertEqual(self.run_cmd("check"), "Some Channel: nothing new\n")
+        self.assertIn("already set up", self.run_cmd("add", "@some"))
+
+    def test_add_with_latest(self):
+        self.run_cmd("add", "@some", "--latest", "2")
+        self.assertEqual(self.fetched, [["video000002", "video000003"]])  # oldest first
+        self.assertEqual(len(self.chan()["downloaded"]), 2)
+
+    def test_new_videos_oldest_first_once(self):
+        self.run_cmd("add", "@some")
+        self.online = [video(5), video(4)] + self.online
+        self.assertIn("2 new video(s) downloaded", self.run_cmd("check"))
+        self.assertEqual(self.fetched, [["video000004", "video000005"]])
+        self.assertIn("nothing new", self.run_cmd("check"))
+        self.assertEqual(len(self.fetched), 1)
+
+    def test_premieres_wait_and_filters_apply(self):
+        self.run_cmd("add", "@some", "--skip", "trailer", "--match", "video|premiere")
+        self.online = [video(7, "Premiere", live_status="is_upcoming"), video(6, "Video trailer"),
+                       video(5, "Podcast"), video(4, "Members", availability="subscriber_only")] + self.online
+        self.assertIn("nothing new", self.run_cmd("check"))
+        self.online[0]["live_status"] = None
+        self.assertIn("1 new video(s) downloaded", self.run_cmd("check"))
+        self.assertEqual(self.fetched, [["video000007"]])
+
+    def test_failures_are_tried_again_then_left(self):
+        self.run_cmd("add", "@some")
+        self.online = [video(4)] + self.online
+        self.failing = {"video000004"}
+        for _ in range(channels.GIVE_UP):
+            self.assertIn("1 failed", self.run_cmd("check"))
+            self.assertEqual(self.code, 1)
+        self.assertIn("nothing new", self.run_cmd("check"))
+        self.assertEqual(len(self.fetched), channels.GIVE_UP)
+
+    def test_due_follows_each_channels_interval(self):
+        self.run_cmd("add", "@some", "--every", "1h")
+        self.online = [video(4)] + self.online
+        self.assertEqual(self.run_cmd("check", "--due"), "")  # checked a moment ago; quiet
+        data = json.loads(Path(os.environ["VIDEO_CHANNELS_FILE"]).read_text())
+        data["channels"]["some-channel"]["last_check"] -= 3600
+        Path(os.environ["VIDEO_CHANNELS_FILE"]).write_text(json.dumps(data))
+        self.assertIn("1 new video(s) downloaded", self.run_cmd("check", "--due"))
+        self.run_cmd("set", "some", "--pause")
+        self.online = [video(5)] + self.online
+        self.assertEqual(self.run_cmd("check"), "No channels to check.\n")
+
+    def test_set_and_folder(self):
+        self.run_cmd("add", "@some")
+        chan = self.chan()
+        self.assertEqual(channels.folder_of(chan, self.settings), Path(self.settings["download_folder"]) / "Some Channel")
+        text = self.run_cmd("set", "Some Channel", "--name", "Mine", "--folder", "~/Movies/{channel}", "--filename", "{date} {title}")
+        self.assertIn("name “Mine”", text)
+        self.assertEqual(channels.folder_of(self.chan(), self.settings), Path.home() / "Movies/Mine")
+        self.assertIn("Nothing to change", self.run_cmd("set", "mine"))
+        self.assertIn("{season}", self.run_cmd("set", "mine", "--filename", "{season}"))
+        self.assertIn("Stopped following Mine", self.run_cmd("remove", "@some"))
+
+    def test_older_videos_by_number_search_and_date(self):
+        self.run_cmd("add", "@some")
+        text = self.run_cmd("videos", "some")
+        self.assertIn("    1. 2023-11-17", text)
+        self.assertIn("Video 1  [video000001]", text)
+        self.run_cmd("get", "some", "2-3", "video000003")
+        self.assertEqual(self.fetched[-1], ["video000001", "video000002", "video000003"])
+        self.assertIn("2 already downloaded", self.run_cmd("get", "some", "2-3"))
+        self.assertEqual(len(self.fetched), 1)
+        self.run_cmd("get", "some", "--search", "video 3", "--list")
+        self.assertEqual(len(self.fetched), 1)  # --list downloads nothing
+        self.run_cmd("get", "some", "--since", "2023-11-17", "--until", "2023-11-17", "--again")
+        self.assertEqual(self.fetched[-1], ["video000003"])
+        self.assertIn("✓ downloaded", self.run_cmd("videos", "some", "--latest", "1"))
+        self.assertIn("Say which videos", self.run_cmd("get", "some"))
+        self.assertIn("no video number 9", self.run_cmd("get", "some", "9"))
+
+    def test_defaults_are_asked_once_then_followed(self):
+        self.settings["channels"].pop("chosen")
+        text = self.run_cmd("add", "@some")
+        self.assertEqual(self.code, 4)
+        self.assertIn("Ask the person", text)
+        self.assertFalse(Path(os.environ["VIDEO_CHANNELS_FILE"]).exists())
+        Path(os.environ["VIDEO_SETTINGS_LOCAL"]).write_text('{"download_folder": "~/Elsewhere"}')
+        with patch.object(channels, "load_settings", lambda: self.settings):
+            text = self.run_cmd("defaults", "--parent", "~/Movies/YouTube/", "--filename", "{date} {title}", "--every", "6h", "--shorts")
+        saved = json.loads(Path(os.environ["VIDEO_SETTINGS_LOCAL"]).read_text())
+        self.assertEqual(saved, {"download_folder": "~/Elsewhere", "channels": {
+            "folder": "~/Movies/YouTube/{channel}", "filename": "{date} {title}", "every": "6h", "shorts": True, "chosen": True}})
+        self.settings["channels"].update(saved["channels"])
+        self.assertIn("every 6 hours", self.run_cmd("add", "@some", "--quality", "720p"))
+        chan = self.chan()
+        self.assertEqual(channels.folder_of(chan, self.settings), Path.home() / "Movies/YouTube/Some Channel")
+        self.assertEqual(channels.tabs_of(chan, self.settings), ["videos", "shorts"])
+        self.assertEqual(channels.opt(chan, self.settings, "quality"), "720p")
+        self.assertIn("Its own choices: quality", self.run_cmd("list"))
+        self.run_cmd("set", "some", "--no-shorts", "--default", "quality")
+        self.assertEqual(channels.tabs_of(self.chan(), self.settings), ["videos"])
+        self.assertIsNone(channels.opt(self.chan(), self.settings, "quality"))
+
+    def test_picks(self):
+        args = argparse.Namespace(picks=["https://youtu.be/video000002?t=3", "1"], search=None, since=None, until=None,
+                                  latest=None, all=False)
+        self.assertEqual([e["id"] for e in channels.choose(self.online, args)], ["video000003", "video000002"])
+
+
+if __name__ == "__main__":
+    unittest.main()

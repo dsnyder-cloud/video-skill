@@ -47,6 +47,7 @@ Just ask, in plain words:
 - "Get the transcript of this YouTube video: …"
 - "Download all the photos in this Reddit post: …"
 - "Download just the audio of this video: …"
+- "Subscribe to this YouTube channel: …" (see below)
 
 In Claude Code you can also type `/video` followed by a link.
 
@@ -54,6 +55,28 @@ The first time the skill reads Chrome, your Mac may ask whether your AI app or T
 control Chrome, or use your Chrome sign-in ("Chrome Safe Storage"). Click **OK** or **Allow**.
 If sign-ins still don't work, give your AI app **Full Disk Access** in
 System Settings › Privacy & Security.
+
+## Follow YouTube channels
+
+Like a YouTube subscription, without the website: you name a channel once, and its new videos
+are downloaded into its own folder on your Mac by themselves.
+
+- "Subscribe to this YouTube channel: https://www.youtube.com/@…"
+- "Show me that channel's older videos" and then "download numbers 3 and 5 to 8"
+- "Check that channel every 6 hours instead" or "put its videos in my Movies folder"
+- "Name its files with the date first"
+- "Which channels am I following?" and "stop following …"
+
+The first time, your assistant asks a few questions and remembers the answers as your defaults:
+the folder that holds one folder per channel, how files are named, how often to look for new
+videos, the quality, and whether Shorts and live streams count. After that, "subscribe to this
+channel" is all you need to say. Any channel can still have its own folder, file names,
+interval and so on.
+
+New videos are fetched by a small background job on your Mac (your assistant turns it on with
+`./run --channels schedule on`). It runs while the Mac is awake and catches up after sleep.
+Turn it off with `./run --channels schedule off`. Following a channel downloads nothing old
+unless you ask for it.
 
 ## Settings
 
@@ -72,7 +95,8 @@ with only the settings you want to change, for example:
 {"download_folder": "~/Movies/Downloads"}
 ```
 
-Updates to the skill never overwrite `settings.local.json`.
+Updates to the skill never overwrite `settings.local.json`, or `channels.local.json` (the
+channels you follow). Your channel defaults are saved in `settings.local.json` under `channels`.
 
 ## Other AI assistants
 
@@ -82,15 +106,17 @@ its commands with `<the video-skill folder>/run`."
 
 ## Update or remove
 
-- **Update:** download the new ZIP and replace the folder, keeping your `settings.local.json`.
+- **Update:** download the new ZIP and replace the folder, keeping your `settings.local.json`
+  and `channels.local.json`.
   Run `install.sh` again.
-- **Remove:** delete the `video-skill` folder, and the `video` folders in `~/.claude/skills`
+- **Remove:** if you follow channels, first run `./run --channels schedule off`. Then delete the `video-skill` folder, and the `video` folders in `~/.claude/skills`
   and `~/.codex/skills`.
 
 ## How it works (for the curious)
 
 - `run` is the launcher. It uses the skill's own tools in `.runtime/`, reads the settings, and
-  runs `skill/scripts/download_video.py` (or `chrome_tabs.py` for Chrome tabs).
+  runs `skill/scripts/download_video.py` (or `chrome_tabs.py` for Chrome tabs, `channels.py`
+  for followed channels).
   Try `./run --doctor` to see the tool versions.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) does the downloading. Reddit and X photos are
   saved by `skill/scripts/reddit_photos.py` and `x_photos.py`.
@@ -104,4 +130,4 @@ its commands with `<the video-skill folder>/run`."
 
 Based on the [youtube-downloader skill by daymade](https://github.com/daymade/claude-code-skills)
 (MIT licence, see `LICENSE` and `UPSTREAM.txt`), extended with more sites, photos, Chrome
-tabs, H.264 output and automatic sign-in.
+tabs, followed channels, H.264 output and automatic sign-in.

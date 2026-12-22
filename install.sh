@@ -21,13 +21,13 @@ for app in "$HOME/.claude" "$HOME/.codex"; do
   cat > "$app/skills/video/SKILL.md" <<STUB
 ---
 name: video
-description: Download videos (and Reddit/X photos) from YouTube, Reddit, TikTok, Instagram, X and other video sites, or every video open in Chrome tabs; fetch YouTube transcripts. Use it for any video link. Saves H.264 MP4 files.
+description: Download videos (and Reddit/X photos) from YouTube, Reddit, TikTok, Instagram, X and other video sites, or every video open in Chrome tabs; follow YouTube channels so new videos download by themselves; fetch YouTube transcripts. Use it for any video link. Saves H.264 MP4 files.
 ---
 
 This is a pointer. The skill is installed in "$here".
 
 1. Read and follow "$here/skill/SKILL.md" and its references/ folder.
-2. Run every command through the launcher "$here/run" (it has its own ffmpeg, Node and yt-dlp): "$here/run" URL for downloads, "$here/run" --chrome-tabs for every video open in Chrome, "$here/run" --tool yt-dlp ... for other yt-dlp commands. Settings (save folder, browser sign-in) are in "$here/settings.json"; personal changes go in "$here/settings.local.json". Reading the browser sign-in needs a run outside any command sandbox.
+2. Run every command through the launcher "$here/run" (it has its own ffmpeg, Node and yt-dlp): "$here/run" URL for downloads, "$here/run" --chrome-tabs for every video open in Chrome, "$here/run" --channels for followed YouTube channels, "$here/run" --tool yt-dlp ... for other yt-dlp commands. Settings (save folder, browser sign-in) are in "$here/settings.json"; personal changes go in "$here/settings.local.json". Reading the browser sign-in needs a run outside any command sandbox.
 STUB
   added="$added $app/skills/video"
 done
