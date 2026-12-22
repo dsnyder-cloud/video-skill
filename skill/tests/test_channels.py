@@ -214,5 +214,53 @@ class Subscriptions(unittest.TestCase):
         self.assertEqual([e["id"] for e in channels.choose(self.online, args)], ["video000003", "video000002"])
 
 
+
+class ReleaseDates(unittest.TestCase):
+    def test_release_and_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            movie = Path(d) / "Test 2025-10-01.mp4"
+            movie.touch()
+            row = {"file": str(movie), "id": "abcd1234567", "title": "A & B"}
+            chan = {"channel_id": CHANNEL, "name": "Example <Show>"}
+            side = movie.with_suffix(".nfo")
+            with patch.object(channels, "published_dates", return_value={row["id"]: "2025-10-02"}):
+                self.assertEqual(channels.release_sidecars(chan, [row]), (1, 0))
+                root = channels.ET.parse(side).getroot()
+                self.assertEqual(root.findtext("aired"), "2025-10-02")
+                self.assertEqual(root.findtext("title"), row["title"])
+                self.assertEqual(root.findtext("uniqueid"), row["id"])
+                self.assertEqual(root.findtext("datesource"), "youtube_published")
+            with patch.object(channels, "published_dates", return_value={}):
+                self.assertEqual(channels.release_sidecars(chan, [row]), (0, 0))
+                side.unlink()
+                self.assertEqual(channels.release_sidecars(chan, [row]), (1, 0))
+                self.assertEqual(channels.ET.parse(side).findtext("premiered"), "2025-10-01")
+                self.assertEqual(channels.ET.parse(side).findtext("datesource"), "youtube_upload_date")
+
+    def test_future_download_writes_sidecar_only_when_enabled(self):
+        with tempfile.TemporaryDirectory() as d:
+            movie = Path(d) / "Video 2026-03-07.mp4"
+            chan = {"channel_id": CHANNEL, "name": "Example", "folder": d}
+            settings = {"download_folder": d, "channels": dict(channels.DEFAULTS)}
+            def finish(*args, env, **kwargs):
+                movie.touch()
+                Path(env["VIDEO_RESULT_FILE"]).write_text(str(movie) + "\n")
+                return argparse.Namespace(returncode=0)
+            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "published_dates", return_value={}):
+                with redirect_stdout(io.StringIO()):
+                    channels.fetch([video(1)], chan, settings)
+                    self.assertFalse(movie.with_suffix(".nfo").exists())
+                    settings["channels"]["release_nfo"] = True
+                    channels.fetch([video(1)], chan, settings)
+                xml = channels.ET.parse(movie.with_suffix(".nfo"))
+                self.assertEqual(xml.findtext("aired"), "2026-03-07")
+                self.assertEqual(xml.findtext("showtitle"), "Example")
+
+    def test_utc(self):
+        feed = b'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015"><entry><yt:videoId>abcd1234567</yt:videoId><published>2026-10-03T22:05:01-07:00</published></entry></feed>'
+        with patch.object(channels, "urlopen", return_value=io.BytesIO(feed)):
+            self.assertEqual(channels.published_dates(CHANNEL), {"abcd1234567": "2026-10-04"})
+
+
 if __name__ == "__main__":
     unittest.main()

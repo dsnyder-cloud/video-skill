@@ -36,6 +36,9 @@ and is never committed.
 """
 
 import argparse
+import xml.etree.ElementTree as ET
+from http.client import HTTPException
+from urllib.request import urlopen
 import contextlib
 import fcntl
 import importlib.util
@@ -333,6 +336,77 @@ def load_downloader():
     return module
 
 
+def published_dates(channel_id: str) -> Dict[str, str]:
+    """Exact UTC publication dates, never the tab's approximate relative times."""
+    if not CHANNEL_ID.fullmatch(channel_id):
+        return {}
+    try:
+        url = "https://www.youtube.com/feeds/videos.xml?channel_id=" + channel_id
+        with urlopen(url, timeout=12) as response:
+            feed = ET.fromstring(response.read(2_000_000))
+        dates = {}
+        for entry in feed.findall("{http://www.w3.org/2005/Atom}entry"):
+            video = entry.findtext("{http://www.youtube.com/xml/schemas/2015}videoId")
+            stamp = entry.findtext("{http://www.w3.org/2005/Atom}published")
+            if video and stamp:
+                dates[video] = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).date().isoformat()
+        return dates
+    except (OSError, ValueError, ET.ParseError, HTTPException):
+        return {}
+
+
+def release_sidecars(chan: dict, rows: list) -> Tuple[int, int]:
+    """Create only missing episode NFOs. A video stays downloaded if its metadata fails."""
+    dates = None
+    made = errors = 0
+    for row in rows:
+        if not row.get("file"):
+            continue
+        video = Path(row["file"])
+        dest = video.with_suffix(".nfo")
+        try:
+            if video.suffix.lower() != ".mp4" or not video.is_file() or dest.exists():
+                continue
+            if dates is None:
+                dates = published_dates(chan["channel_id"])
+            date = dates.get(row["id"])
+            source = "youtube_published"
+            if not date:
+                match = re.search(r"(\d{4}-\d{2}-\d{2})(?: \[[\w-]{11}\])?$", video.stem)
+                if not match:
+                    raise ValueError("no date")
+                date = datetime.strptime(match.group(1), "%Y-%m-%d").date().isoformat()
+                source = "youtube_upload_date"
+            root = ET.Element("episodedetails")
+            for field, value in (("title", row["title"]), ("showtitle", chan["name"]), ("aired", date),
+                                 ("premiered", date), ("datesource", source)):
+                ET.SubElement(root, field).text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
+            ET.SubElement(root, "uniqueid", type="youtube", default="true").text = row["id"]
+            raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            ET.fromstring(raw)
+            with dest.open("xb") as output:
+                output.write(raw)
+            made += 1
+        except FileExistsError:
+            continue
+        except (OSError, ValueError, ET.ParseError) as error:
+            print(f"Sidecar unavailable for {row['id']}: {error}", file=sys.stderr)
+            errors += 1
+    return made, errors
+
+
+def cmd_sidecars(args, settings) -> int:
+    with saved(write=False) as data:
+        selected = [find(data, args.channel)[1]] if args.channel else list(data["channels"].values())
+    made = errors = 0
+    for chan in selected:
+        count, bad = release_sidecars(chan, chan["downloaded"])
+        made += count
+        errors += bad
+    print(f"Release sidecars created: {made}. Issues: {errors}.")
+    return int(bool(errors))
+
+
 def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, bool, List[Path]]]:
     """Download the entries in order. Every download finishes before any conversion starts."""
     folder = folder_of(chan, settings)
@@ -364,6 +438,8 @@ def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, b
                 if downloader.needs_h264(path):
                     print(f"\n=== Convert: {path.name}", flush=True)
                     files[index] = downloader.ensure_h264(path)
+    if settings["channels"].get("release_nfo"):
+        release_sidecars(chan, [dict(entry, file=str(path)) for entry, ok, files in results if ok for path in files])
     return results
 
 
@@ -856,6 +932,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("channel")
     add.add_argument("--latest", type=int, help="also download its newest N videos now")
     commands.add_parser("list")
+    commands.add_parser("sidecars").add_argument("channel", nargs="?")
     change = commands.add_parser("set", parents=[options, own])
     change.add_argument("channel")
     change.add_argument("--default", action="append", choices=FIELDS, help="give this choice back to the defaults")
@@ -876,7 +953,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-COMMANDS = {"defaults": cmd_defaults, "add": cmd_add, "list": cmd_list, "set": cmd_set, "remove": cmd_remove, "check": cmd_check,
+COMMANDS = {"sidecars": cmd_sidecars, "defaults": cmd_defaults, "add": cmd_add, "list": cmd_list, "set": cmd_set, "remove": cmd_remove, "check": cmd_check,
             "videos": cmd_videos, "get": cmd_get, "schedule": cmd_schedule, "log": cmd_log}
 
 
