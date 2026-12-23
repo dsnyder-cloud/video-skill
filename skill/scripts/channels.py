@@ -38,7 +38,7 @@ and is never committed.
 import argparse
 import xml.etree.ElementTree as ET
 from http.client import HTTPException
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 import contextlib
 import fcntl
 import importlib.util
@@ -426,6 +426,97 @@ def cmd_sidecars(args, settings) -> int:
     return int(bool(errors))
 
 
+# A channel download's sidecar matches Tag and Cove's shared thumbnail convention.
+THUMB_SIZES = ("maxresdefault.jpg", "hq720.jpg", "sddefault.jpg", "hqdefault.jpg")
+THUMB_VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".m4v"}
+
+
+def thumbnail_jpeg(raw: bytes) -> Optional[bytes]:
+    """Reject unavailable-size placeholders; normalize a real JPEG to 960x540."""
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=codec_name,width,height", "-of", "json", "-i", "pipe:0"],
+        input=raw, capture_output=True, timeout=12)
+    if probe.returncode:
+        return None
+    streams = json.loads(probe.stdout).get("streams", [])
+    if not streams:
+        return None
+    image = streams[0]
+    if image.get("codec_name") != "mjpeg" or image.get("width", 0) < 480 or image.get("height", 0) < 270:
+        return None
+    for quality in ("3", "6", "9"):
+        converted = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", "pipe:0", "-vf",
+             "scale=960:540:force_original_aspect_ratio=increase,crop=960:540,setsar=1",
+             "-frames:v", "1", "-c:v", "mjpeg", "-q:v", quality,
+             "-f", "image2pipe", "pipe:1"], input=raw, capture_output=True, timeout=15)
+        jpeg = converted.stdout
+        if converted.returncode == 0 and 4 < len(jpeg) < 500_000 and jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"):
+            return jpeg
+    return None
+
+
+def youtube_thumbnail(video_id: str) -> Optional[bytes]:
+    """Fetch only the public artwork for this exact YouTube ID, never the video."""
+    if not VIDEO_ID.fullmatch(video_id):
+        return None
+    prefix = "https://i.ytimg.com/vi/" + video_id + "/"
+    for size in THUMB_SIZES:
+        try:
+            request = Request(prefix + size, headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(request, timeout=10) as response:
+                if not response.geturl().startswith(prefix):
+                    continue
+                raw = response.read(8_000_001)
+            if len(raw) > 8_000_000 or not raw.startswith(b"\xff\xd8"):
+                continue
+            jpeg = thumbnail_jpeg(raw)
+            if jpeg:
+                return jpeg
+        except (OSError, ValueError, HTTPException, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def save_youtube_thumbnail(video: Path, video_id: str, folder: Path) -> bool:
+    """Install beside a newly downloaded video; never let artwork failure fail the download."""
+    if video.suffix.lower() not in THUMB_VIDEO_EXTS:
+        return False
+    temp = None
+    try:
+        if video.is_symlink() or not video.is_file() or not video.resolve().is_relative_to(folder.resolve()):
+            return False
+        dest = video.with_name("." + video.name + ".jpg")
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            return False
+        jpeg = youtube_thumbnail(video_id)
+        if not jpeg:
+            print(f"YouTube thumbnail unavailable for {video_id}; leaving fallback artwork to Tag.", file=sys.stderr)
+            return False
+        # Tag may have already generated a frame while a batch was converting.
+        # The downloader reports only new files, so prefer YouTube's original for those.
+        with tempfile.NamedTemporaryFile(prefix=".youtube-thumbnail-", suffix=".tmp", dir=video.parent, delete=False) as output:
+            temp = Path(output.name)
+            output.write(jpeg)
+            output.flush()
+            os.fsync(output.fileno())
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            return False
+        os.chmod(temp, 0o644)
+        os.replace(temp, dest)
+        temp = None
+        print(f"YouTube thumbnail: {dest.name}")
+        return True
+    except (OSError, ValueError, HTTPException, subprocess.SubprocessError) as error:
+        print(f"YouTube thumbnail unavailable for {video_id}: {type(error).__name__}; leaving fallback artwork to Tag.", file=sys.stderr)
+        return False
+    finally:
+        if temp is not None:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+
+
 def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, bool, List[Path]]]:
     """Download the entries in order. Every download finishes before any conversion starts."""
     folder = folder_of(chan, settings)
@@ -457,6 +548,11 @@ def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, b
                 if downloader.needs_h264(path):
                     print(f"\n=== Convert: {path.name}", flush=True)
                     files[index] = downloader.ensure_h264(path)
+    if not audio and settings["channels"].get("youtube_thumbnails", True):
+        for entry, ok, files in results:
+            if ok:
+                for path in files:
+                    save_youtube_thumbnail(path, entry["id"], folder)
     if settings["channels"].get("release_nfo"):
         release_sidecars(chan, [dict(entry, file=str(path)) for entry, ok, files in results if ok for path in files])
     return results

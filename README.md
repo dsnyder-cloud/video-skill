@@ -78,6 +78,11 @@ New videos are fetched by a small background job on your Mac (your assistant tur
 Turn it off with `./run --channels schedule off`. Following a channel downloads nothing old
 unless you ask for it.
 
+New subscription videos also get their original YouTube artwork as a hidden 960 × 540 JPEG
+beside the finished file (e.g. `.video.mp4.jpg`), compatible with Tag and Cove. If YouTube
+artwork is unavailable the download is still successful and Tag may generate a frame thumbnail.
+To opt out, set `"youtube_thumbnails": false` inside `channels` in `settings.local.json`.
+
 ## Settings
 
 The settings are in `settings.json` in the skill's folder:

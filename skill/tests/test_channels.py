@@ -246,7 +246,7 @@ class ReleaseDates(unittest.TestCase):
                 movie.touch()
                 Path(env["VIDEO_RESULT_FILE"]).write_text(str(movie) + "\n")
                 return argparse.Namespace(returncode=0)
-            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "published_dates", return_value={}), patch.object(channels, "watch_date", return_value=None):
+            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "save_youtube_thumbnail"), patch.object(channels, "published_dates", return_value={}), patch.object(channels, "watch_date", return_value=None):
                 with redirect_stdout(io.StringIO()):
                     channels.fetch([video(1)], chan, settings)
                     self.assertFalse(movie.with_suffix(".nfo").exists())
@@ -267,6 +267,67 @@ class ReleaseDates(unittest.TestCase):
         feed = b'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015"><entry><yt:videoId>abcd1234567</yt:videoId><published>2026-10-03T22:05:01-07:00</published></entry></feed>'
         with patch.object(channels, "urlopen", return_value=io.BytesIO(feed)):
             self.assertEqual(channels.published_dates(CHANNEL), {"abcd1234567": "2026-10-04"})
+
+
+class YouTubeThumbnails(unittest.TestCase):
+    def test_fetch_sizes_in_order_without_network(self):
+        class Response(io.BytesIO):
+            def __init__(self, url, data):
+                super().__init__(data)
+                self.url = url
+            def geturl(self):
+                return self.url
+        fake = b"\xff\xd8stub"
+        requested = []
+        def open_(request, timeout):
+            requested.append(request.full_url)
+            return Response(request.full_url, fake)
+        with patch.object(channels, "urlopen", open_), patch.object(channels, "thumbnail_jpeg", side_effect=[None, None, b"jpeg"]) as transform:
+            self.assertEqual(channels.youtube_thumbnail("abcd1234567"), b"jpeg")
+            self.assertEqual([url.rsplit("/", 1)[1] for url in requested], list(channels.THUMB_SIZES[:3]))
+            self.assertEqual(transform.call_count, 3)
+            self.assertIsNone(channels.youtube_thumbnail("../bad"))
+
+    def test_saving_only_the_hidden_sidecar_and_keep_fallback_on_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            video = root / "Some title.mp4"
+            video.write_bytes(b"video")
+            thumb = root / ".Some title.mp4.jpg"
+            thumb.write_bytes(b"generated frame")
+            with patch.object(channels, "youtube_thumbnail", return_value=None):
+                self.assertFalse(channels.save_youtube_thumbnail(video, "abcd1234567", root))
+                self.assertEqual(thumb.read_bytes(), b"generated frame")
+            with patch.object(channels, "youtube_thumbnail", return_value=b"youtube artwork"):
+                self.assertTrue(channels.save_youtube_thumbnail(video, "abcd1234567", root))
+                self.assertEqual(thumb.read_bytes(), b"youtube artwork")
+                self.assertEqual(video.read_bytes(), b"video")
+                self.assertFalse(channels.save_youtube_thumbnail(video, "abcd1234567", root / "other"))
+                self.assertFalse(channels.save_youtube_thumbnail(root / "audio.mp3", "abcd1234567", root))
+            self.assertEqual(set(root.iterdir()), {video, thumb})
+
+    def test_fetch_default_optout_and_failed_download(self):
+        with tempfile.TemporaryDirectory() as d:
+            movie = Path(d) / "Video.mp4"
+            chan = {"name": "Example", "folder": d}
+            settings = {"download_folder": d, "channels": dict(channels.DEFAULTS)}
+            fail = False
+            def finish(*args, env, **kwargs):
+                movie.write_bytes(b"video")
+                Path(env["VIDEO_RESULT_FILE"]).write_text(str(movie) + "\n")
+                return argparse.Namespace(returncode=1 if fail else 0)
+            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "save_youtube_thumbnail") as art:
+                result = channels.fetch([video(1)], chan, settings)
+                self.assertTrue(result[0][1])
+                art.assert_called_once_with(movie, "video000001", Path(d))
+                art.reset_mock()
+                settings["channels"]["youtube_thumbnails"] = False
+                channels.fetch([video(1)], chan, settings)
+                art.assert_not_called()
+                settings["channels"]["youtube_thumbnails"] = True
+                fail = True
+                channels.fetch([video(1)], chan, settings)
+                art.assert_not_called()
 
 
 if __name__ == "__main__":
