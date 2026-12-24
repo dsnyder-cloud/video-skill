@@ -2,11 +2,13 @@
 
 A skill for AI assistants. It lets your AI download videos for you: you paste a link, or say
 "download every video I have open in Chrome", and the files appear in your Downloads folder
-as MP4s that play on any device.
+as broadly compatible MP4s. You can also follow YouTube channels so their new uploads
+appear automatically, with their thumbnails and optional media-library metadata.
 
 **Sites:** YouTube, Reddit (videos, photos and photo slideshows), TikTok, Instagram,
-X/Twitter (videos and photos) and more. It can also fetch YouTube
-transcripts and subtitles.
+X/Twitter (videos and photos), RedGifs and other supported video sites. It can also fetch
+YouTube transcripts and subtitles without downloading the whole video, save audio-only MP3s,
+and handle authorized HLS stream links. Site access and available quality can vary.
 
 Only download videos you have the right to keep, and follow each site's rules.
 
@@ -52,9 +54,9 @@ Just ask, in plain words:
 In Claude Code you can also type `/video` followed by a link.
 
 The first time the skill reads Chrome, your Mac may ask whether your AI app or Terminal may
-control Chrome, or use your Chrome sign-in ("Chrome Safe Storage"). Click **OK** or **Allow**.
-If sign-ins still don't work, give your AI app **Full Disk Access** in
-System Settings › Privacy & Security.
+control Chrome, or use your Chrome sign-in ("Chrome Safe Storage"). Approve only if you want
+the skill to have that access. If background sign-ins fail, run the download/check manually with
+the necessary browser permissions. Restricted content still requires your own authorized access.
 
 ## Follow YouTube channels
 
@@ -71,21 +73,102 @@ The first time, your assistant asks a few questions and remembers the answers as
 the folder that holds one folder per channel, how files are named, how often to look for new
 videos, the quality, and whether Shorts and live streams count. After that, "subscribe to this
 channel" is all you need to say. Any channel can still have its own folder, file names,
-interval and so on.
+interval and so on. Choose optional Shorts, finished live streams, audio-only downloads,
+and title filters. A paused channel keeps its history; resuming it continues following.
+Unfollowing never deletes downloaded files.
 
 New videos are fetched by a small background job on your Mac (your assistant turns it on with
-`./run --channels schedule on`). It runs while the Mac is awake and catches up after sleep.
+`./run --channels schedule on`). The ordinary scheduler wakes every 15 minutes while the Mac is
+awake and checks channels whose chosen interval has passed.
 Turn it off with `./run --channels schedule off`. If you follow many daily channels,
 `./run --channels schedule on --staggered` spreads them across 24 groups, checking one
 about every hour, without a burst after sleep or a long download. The other intervals
 are unchanged. New daily channels join the smallest group, and removing one does
 not reshuffle the others. `schedule on --no-staggered` restores ordinary interval checks.
-Following a channel downloads nothing old unless you ask for it.
+Following a channel normally starts with future uploads. Ask for older downloads explicitly;
+the initial recent uploads are marked as already seen so subscribing does not fetch the archive.
+
+### Examples for a channel
+
+You can ask your assistant to do all of this in plain language, or use the command line:
+
+```sh
+# Choose defaults the first time (one folder per channel)
+./run --channels defaults --parent "$HOME/Movies/Videos" --filename "{date} {title}" --every 1d --quality 1080p --shorts
+
+./run --channels add "@ExampleChannel" --latest 3
+./run --channels schedule on --staggered
+./run --channels schedule status
+./run --channels list
+./run --channels check "@ExampleChannel"
+./run --channels videos "@ExampleChannel" --shorts
+./run --channels get "@ExampleChannel" 3 5-8 --shorts
+./run --channels get "@ExampleChannel" --shorts --all --list
+./run --channels log
+```
+
+The final `get --list` example previews the selection without downloading; confirm a large
+batch before fetching it. Remove `--list` after the selection is approved. You can select
+older videos by number, ID, link, latest count, title search or date range; the listed dates
+for older videos may be approximate, but upload dates in filenames come from the video.
+Completed downloads are skipped by default. `--again` allows an intentional repeat.
+
+### Thumbnails, release dates and media libraries
 
 New subscription videos also get their original YouTube artwork as a hidden 960 × 540 JPEG
-beside the finished file (e.g. `.video.mp4.jpg`), compatible with Tag and Cove. If YouTube
-artwork is unavailable the download is still successful and Tag may generate a frame thumbnail.
-To opt out, set `"youtube_thumbnails": false` inside `channels` in `settings.local.json`.
+beside the finished file (e.g. `.video.mp4.jpg`), compatible with Tag and Cove Player.
+If YouTube artwork is unavailable, the download is still successful and Tag may generate a
+frame thumbnail. Artwork failures do not cause another download. Audio-only downloads do not
+get a thumbnail. Set `"youtube_thumbnails": false` inside `channels` in `settings.local.json`
+to opt out.
+
+With `"release_nfo": true` in the same settings object, finished MP4 downloads also receive
+a same-stem episode NFO (for example, `video.nfo`) with the title, channel and release date.
+The date is YouTube's UTC publication date from the feed or watch page, or the upload date
+at the end of a dated filename when publication metadata is unavailable. This can differ
+from a local calendar date or the date a podcast first aired elsewhere.
+`./run --channels sidecars` (or add a channel name) fills missing NFOs from download history,
+without downloading the videos again or overwriting existing NFOs.
+
+### Reliable downloads and network storage
+
+A failed channel download stays in the retry queue, including a requested older video.
+Scheduled retries back off from 15 minutes to longer delays, eventually retrying at most once
+a day after five failed attempts. With the staggered scheduler, up to three eligible failed
+videos outside the scheduled channel group can also be retried per wake without rechecking
+all their channels. Completed downloads are not repeated.
+
+After three failed attempts, the failure report includes each pending video's channel, title,
+exact video ID, attempt count and latest classified reason. This lets an assistant show the
+problem and ask which videos to keep retrying or skip. The skill provides the report; an
+assistant or separate monitoring integration can surface it to you.
+
+```sh
+./run --channels failures              # three or more failed attempts
+./run --channels failures --threshold 1 # all pending failures
+./run --channels failures --json       # machine-readable report
+
+# Preview which exact pending video would stop retrying:
+./run --channels skip-failed "@ExampleChannel" VIDEO_ID
+# Only after you approve that exact selection:
+./run --channels skip-failed "@ExampleChannel" VIDEO_ID --confirm
+```
+
+Skipping stops automatic retries for the selected IDs; it does not delete existing files.
+An explicitly requested `get` can try a skipped ID again.
+
+If you save subscription videos to a NAS or other mounted storage, enable
+`"stage_downloads": true` in `channels` in `settings.local.json`. Videos finish locally
+on the skill's runtime drive, then are copied to the destination and checked using file size
+and a SHA-256 readback before publication, without overwriting existing files. If a network
+write fails, the verified completed local copy is retained for the next retry rather than
+fetched again. Keep enough local storage for the largest download and any pending copies;
+`"stage_min_free_bytes"` optionally specifies a free-space threshold checked before beginning
+a fresh staged download. Once publication succeeds and the result is recorded, the
+successfully staged copy is cleaned up.
+
+### Optional integrations
+
 Optionally set `"after_download": ["/path/to/local-catalog-refresh"]` in the same
 settings object. The command is run once per successful batch of new videos, after
 conversion and sidecars, with `VIDEO_CHANNEL_FOLDER` set to that channel’s folder.
@@ -113,8 +196,25 @@ with only the settings you want to change, for example:
 {"download_folder": "~/Movies/Downloads"}
 ```
 
-Updates to the skill never overwrite `settings.local.json`, or `channels.local.json` (the
-channels you follow). Your channel defaults are saved in `settings.local.json` under `channels`.
+Your local settings and subscription history live in `settings.local.json` and
+`channels.local.json`. Preserve both when updating. Your channel defaults are saved in
+`settings.local.json` under `channels`, and optional integrations can live in that same object:
+
+```json
+{
+  "channels": {
+    "youtube_thumbnails": true,
+    "release_nfo": true,
+    "stage_downloads": true,
+    "stage_min_free_bytes": 10737418240
+  }
+}
+```
+
+Merge these choices into your existing local settings; do not discard channel defaults.
+These are example optional settings (the release NFO and staging options are off until
+enabled). The free-space value is 10 GiB, not a quota. Keep your local settings, history,
+notification routes and account data private.
 
 ## Other AI assistants
 
@@ -139,8 +239,8 @@ its commands with `<the video-skill folder>/run`."
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) does the downloading. Reddit and X photos are
   saved by `skill/scripts/reddit_photos.py` and `x_photos.py`.
 - Videos are kept as the site's own H.264 when it has one (usually 1080p). Otherwise they
-  are converted with the Mac's hardware video encoder. When several files are downloaded,
-  all downloads finish before any converting starts.
+  are converted with the Mac's hardware video encoder. With ordinary multi-file downloads, all downloads finish before conversion starts;
+  optional staged subscription downloads instead finish and verify each file before publication.
 - Tests: `.runtime/env/bin/python3 -m unittest discover -s skill/tests`
 - `claude-stub.md` is the maintainer's own pointer file; `install.sh` writes yours.
 
@@ -148,4 +248,5 @@ its commands with `<the video-skill folder>/run`."
 
 Based on the [youtube-downloader skill by daymade](https://github.com/daymade/claude-code-skills)
 (MIT licence, see `LICENSE` and `UPSTREAM.txt`), extended with more sites, photos, Chrome
-tabs, followed channels, H.264 output and automatic sign-in.
+tabs, followed channels, H.264 output, authorized sign-in, thumbnails, metadata,
+verified publication, and retry management.
