@@ -145,6 +145,31 @@ class Subscriptions(unittest.TestCase):
         self.assertIn("nothing new", self.run_cmd("check"))
         self.assertEqual(len(self.fetched), channels.GIVE_UP)
 
+    def test_failed_manual_baseline_and_older_ids_are_retried(self):
+        self.run_cmd("add", "@some")
+        self.failing = {"video000002", "oldvideo001"}
+        self.run_cmd("get", "some", "video000002", "oldvideo001")
+        self.assertEqual(set(self.chan()["failed"]), self.failing)
+        self.online = [video(n) for n in range(25, 10, -1)]  # both failed IDs outside recent look
+        self.failing.clear()
+        self.run_cmd("check")
+        # Exact prior failed IDs are retried as well as new uploads.
+        self.assertTrue({"video000002", "oldvideo001"} <= set(self.fetched[-1]))
+        self.assertFalse(self.chan()["failed"])
+        self.assertTrue({"video000002", "oldvideo001"} <= {item["id"] for item in self.chan()["downloaded"]})
+
+    def test_exact_id_get_fills_titles_from_other_tabs(self):
+        self.run_cmd("add", "@some")
+        normal_listing = self.listing
+        def with_shorts(address, tab, limit):
+            if tab == "shorts":
+                return {}, [dict(video(4, "Short Title"), tab="shorts")]
+            return normal_listing(address, tab, limit)
+        with patch.object(channels, "listing", with_shorts):
+            self.run_cmd("get", "some", "video000002", "video000004")
+        self.assertEqual({item["id"]: item["title"] for item in self.chan()["downloaded"]},
+                         {"video000002": "Video 2", "video000004": "Short Title"})
+
     def test_due_follows_each_channels_interval(self):
         self.run_cmd("add", "@some", "--every", "1h")
         self.online = [video(4)] + self.online
@@ -156,6 +181,31 @@ class Subscriptions(unittest.TestCase):
         self.run_cmd("set", "some", "--pause")
         self.online = [video(5)] + self.online
         self.assertEqual(self.run_cmd("check"), "No channels to check.\n")
+
+    def test_staggered_entry_point_reserves_one_group_per_hour(self):
+        self.run_cmd("add", "@some")
+        self.online = [video(4)] + self.online
+        now = 1_800_000_000
+        with patch.object(channels.time, "time", return_value=now):
+            self.assertIn("1 new video(s) downloaded", self.run_cmd("check", "--due", "--staggered"))
+        self.online.insert(0, video(5))
+        with patch.object(channels.time, "time", return_value=now + 15 * 60):
+            self.assertEqual(self.run_cmd("check", "--due", "--staggered"), "")
+            # A manual check is independent of the scheduled group.
+            self.assertIn("1 new video(s) downloaded", self.run_cmd("check", "some"))
+        schedule = json.loads(Path(os.environ["VIDEO_CHANNELS_FILE"]).read_text())["hourly_stagger"]
+        self.assertEqual(schedule["next_group"], 1)
+        self.assertEqual(len(self.chan()["downloaded"]), 2)
+
+    def test_skipped_wake_does_not_reserve_group(self):
+        self.run_cmd("add", "@some")
+        with channels.one_run_at_a_time(quiet=False):
+            # A quiet launchd check exits without touching subscription scheduling.
+            with self.assertRaises(SystemExit) as caught:
+                self.run_cmd("check", "--due", "--staggered")
+            self.assertEqual(caught.exception.code, 0)
+        state = json.loads(Path(os.environ["VIDEO_CHANNELS_FILE"]).read_text())
+        self.assertNotIn("hourly_stagger", state)
 
     def test_set_and_folder(self):
         self.run_cmd("add", "@some")
@@ -213,6 +263,129 @@ class Subscriptions(unittest.TestCase):
                                   latest=None, all=False)
         self.assertEqual([e["id"] for e in channels.choose(self.online, args)], ["video000003", "video000002"])
 
+
+
+class StaggeredSchedule(unittest.TestCase):
+    def setUp(self):
+        self.settings = {"channels": dict(channels.DEFAULTS, every="1d")}
+        self.data = {"channels": {f"channel-{i:03}": {"name": str(i), "last_check": 1} for i in range(153)}}
+        self.now = 1_800_000_000
+
+    def test_first_group_waits_until_top_of_hour(self):
+        self.assertEqual(channels.stagger_due(self.data, self.settings, self.now - 900), [])
+        self.assertNotIn("last_group_at", self.data["hourly_stagger"])
+        self.assertEqual(len(channels.stagger_due(self.data, self.settings, self.now)), 7)
+
+    def test_balanced_daily_groups_and_stability(self):
+        schedule = channels.stagger_groups(self.data, self.settings)
+        groups = dict(schedule["groups"])
+        sizes = [list(groups.values()).count(i) for i in range(24)]
+        self.assertEqual(sorted(sizes), [6] * 15 + [7] * 9)
+        self.data["channels"].pop("channel-000")
+        self.data["channels"]["new-channel"] = {"name": "New"}
+        updated = channels.stagger_groups(self.data, self.settings)["groups"]
+        self.assertEqual(updated["new-channel"], 0)
+        self.assertEqual({k: v for k, v in groups.items() if k != "channel-000"},
+                         {k: v for k, v in updated.items() if k != "new-channel"})
+
+    def test_all_channels_once_no_catchup_storm(self):
+        seen = []
+        for i in range(24):
+            now = self.now + 3600 * i + (10 * 3600 if i > 10 else 0)
+            keys = channels.stagger_due(self.data, self.settings, now)
+            self.assertIn(len(keys), (6, 7))
+            seen += keys
+            self.assertEqual(channels.stagger_due(self.data, self.settings, now + 900), [])
+        self.assertEqual(len(seen), 153)
+        self.assertEqual(set(seen), set(self.data["channels"]))
+        self.assertEqual(self.data["hourly_stagger"]["next_group"], 0)
+
+    def test_faster_override_and_paused_channel(self):
+        self.data["channels"]["channel-000"]["paused"] = True
+        self.data["channels"]["fast"] = {"every": "15m", "last_check": self.now - 900}
+        self.data["channels"]["slow"] = {"every": "2d", "last_check": self.now}
+        keys = channels.stagger_due(self.data, self.settings, self.now)
+        self.assertNotIn("channel-000", keys)
+        self.assertIn("fast", keys)
+        self.assertNotIn("slow", keys)
+        self.data["channels"]["fast"]["last_check"] = self.now
+        self.assertEqual(channels.stagger_due(self.data, self.settings, self.now + 900), ["fast"])
+
+    def test_launchd_stagger_preference_and_no_immediate_download(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            agent = folder / "agent.plist"
+            local = folder / "settings.json"
+            with patch.object(channels, "agent_file", return_value=agent), \
+                    patch.object(channels, "local_settings_file", return_value=local), \
+                    patch.object(channels, "runtime_dir", return_value=folder), \
+                    patch.object(channels.subprocess, "run", return_value=argparse.Namespace(returncode=0)):
+                with redirect_stdout(io.StringIO()):
+                    channels.cmd_schedule(argparse.Namespace(action="on", staggered=True), self.settings)
+                config = channels.plistlib.loads(agent.read_bytes())
+                self.assertIn("--staggered", config["ProgramArguments"])
+                self.assertIn("--due", config["ProgramArguments"])
+                self.assertFalse(config["RunAtLoad"])
+                self.assertEqual(config["StartCalendarInterval"], [{"Minute": i} for i in range(0, 60, 15)])
+                self.assertTrue(json.loads(local.read_text())["channels"]["hourly_stagger"])
+                with redirect_stdout(io.StringIO()):
+                    channels.cmd_schedule(argparse.Namespace(action="on", staggered=None), self.settings)
+                self.assertIn("--staggered", channels.plistlib.loads(agent.read_bytes())["ProgramArguments"])
+                with redirect_stdout(io.StringIO()):
+                    channels.cmd_schedule(argparse.Namespace(action="on", staggered=False), self.settings)
+                config = channels.plistlib.loads(agent.read_bytes())
+                self.assertNotIn("--staggered", config["ProgramArguments"])
+                self.assertTrue(config["RunAtLoad"])
+                self.assertEqual(config["StartInterval"], channels.TICK)
+
+
+class AfterDownload(unittest.TestCase):
+    def test_hook_once_on_success_after_sidecars_not_empty_or_failed(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            movies = [folder / "Video 2026-03-07.mp4", folder / "Second 2026-03-08.mp4"]
+            chan = {"channel_id": CHANNEL, "name": "Example", "folder": d}
+            command = ["/path/to/catalog-refresh", "arg"]
+            settings = {"download_folder": d, "channels": dict(channels.DEFAULTS, release_nfo=True, after_download=command)}
+            events = []
+            def finish(args, env, **kwargs):
+                if args == command:
+                    events.append("hook")
+                    self.assertEqual(env["VIDEO_CHANNEL_FOLDER"], d)
+                    self.assertTrue(all(movie.with_suffix(".nfo").is_file() for movie in movies))
+                    self.assertTrue(all(movie.with_name("." + movie.name + ".jpg").is_file() for movie in movies))
+                    return argparse.Namespace(returncode=0)
+                movie = movies[events.count("video")]
+                movie.touch()
+                Path(env["VIDEO_RESULT_FILE"]).write_text(str(movie) + "\n")
+                events.append("video")
+                return argparse.Namespace(returncode=0)
+            def artwork(movie, video_id, folder):
+                movie.with_name("." + movie.name + ".jpg").write_bytes(b"jpeg")
+                events.append("thumbnail")
+            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "note"), \
+                    patch.object(channels, "save_youtube_thumbnail", artwork), \
+                    patch.object(channels, "published_dates", return_value={}), patch.object(channels, "watch_date", return_value=None):
+                with redirect_stdout(io.StringIO()):
+                    channels.fetch([video(1), video(2)], chan, settings)
+                self.assertEqual(events, ["video", "video", "thumbnail", "thumbnail", "hook"])
+                channels.after_download(chan, settings, [(video(1), False, [movies[0]])])
+                channels.after_download(chan, settings, [])
+                self.assertEqual(events.count("hook"), 1)
+                # A successful invocation that returned no new file is also a no-op.
+                channels.after_download(chan, settings, [(video(1), True, [])])
+                self.assertEqual(events.count("hook"), 1)
+
+    def test_failure_never_changes_successful_download(self):
+        with tempfile.TemporaryDirectory() as d:
+            movie = Path(d) / "Video.mp4"
+            movie.touch()
+            chan = {"name": "Example", "folder": d}
+            settings = {"download_folder": d, "channels": dict(channels.DEFAULTS, after_download=["refresh"])}
+            with patch.object(channels.subprocess, "run", side_effect=OSError("offline")), patch.object(channels, "note") as log:
+                channels.after_download(chan, settings, [(video(1), True, [movie])])
+                log.assert_called_once()
+                self.assertTrue(movie.exists())
 
 
 class ReleaseDates(unittest.TestCase):

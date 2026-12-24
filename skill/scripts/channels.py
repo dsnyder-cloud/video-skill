@@ -58,7 +58,9 @@ from urllib.parse import parse_qs, urlparse
 BASE = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name("download_video.py")
 LABEL = "cloud.video-skill.channels"
-TICK = 900  # the background agent wakes this often; a channel's own interval decides whether it is looked at
+TICK = 900  # the ordinary background agent wakes this often
+STAGGER_HOURS = 24
+HOUR_SECONDS = 3600
 BASELINE = 50  # videos per tab taken as "already there" when a channel is set up
 LOOK = 15  # newest videos per tab compared at each check
 GIVE_UP = 5  # failed tries before a video is left alone
@@ -517,6 +519,35 @@ def save_youtube_thumbnail(video: Path, video_id: str, folder: Path) -> bool:
                 temp.unlink()
 
 
+def after_download(chan: dict, settings: dict, results) -> None:
+    """Optionally ask a local catalog to refresh once per completed video batch.
+
+    A hook failure does not fail the download or cause it to be downloaded again.
+    The command is a local settings array, never constructed from channel titles.
+    """
+    command = settings["channels"].get("after_download")
+    if not command:
+        return
+    if not isinstance(command, list) or not all(isinstance(arg, str) for arg in command) or not command[0]:
+        print("Channel after_download must be a command argument list in local settings.", file=sys.stderr)
+        return
+    try:
+        folder = folder_of(chan, settings)
+        if not any(ok and any(path.suffix.lower() in THUMB_VIDEO_EXTS and path.is_file()
+                             and not path.is_symlink() and path.resolve().is_relative_to(folder.resolve())
+                             for path in files) for _, ok, files in results):
+            return
+        result = subprocess.run(command, env=dict(os.environ, VIDEO_CHANNEL_FOLDER=str(folder)), timeout=90)
+        if result.returncode:
+            note(f"Post-download catalog refresh failed ({result.returncode}); videos retained.")
+        else:
+            note(f"Post-download catalog refresh completed for {chan['name']}.")
+    except (OSError, subprocess.SubprocessError) as error:
+        # A log failure on a full/offline drive is no reason to lose a successful download.
+        with contextlib.suppress(OSError):
+            note(f"Post-download catalog refresh unavailable ({type(error).__name__}); videos retained.")
+
+
 def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, bool, List[Path]]]:
     """Download the entries in order. Every download finishes before any conversion starts."""
     folder = folder_of(chan, settings)
@@ -555,6 +586,7 @@ def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, b
                     save_youtube_thumbnail(path, entry["id"], folder)
     if settings["channels"].get("release_nfo"):
         release_sidecars(chan, [dict(entry, file=str(path)) for entry, ok, files in results if ok for path in files])
+    after_download(chan, settings, results)
     return results
 
 
@@ -594,16 +626,29 @@ def check_channel(key: str, settings: dict) -> Tuple[int, int]:
     with saved(write=False) as data:
         chan = json.loads(json.dumps(data["channels"][key]))
     seen, fresh, skipped = set(chan["seen"]), [], []
+    already_downloaded = {item["id"] for item in chan["downloaded"]}
+    failed = set(chan["failed"]) - already_downloaded
+    observed = set()
     for tab in tabs_of(chan, settings):
         _, entries = listing(chan["address"], tab, LOOK)
         for entry in entries:
-            if entry["id"] in seen or entry["live_status"] in ("is_upcoming", "is_live"):
+            video = entry["id"]
+            if video in observed:
+                continue
+            observed.add(video)
+            if (video in seen and video not in failed) or entry["live_status"] in ("is_upcoming", "is_live"):
                 continue  # premieres and running streams are taken once they are finished videos
-            seen.add(entry["id"])
             if entry["availability"] in LOCKED or not wanted(entry, chan):
-                skipped.append(entry["id"])
+                skipped.append(video)
             else:
                 fresh.append(entry)
+    # An explicitly requested older video can fail after it was already in the
+    # subscription baseline or has fallen outside the recent listing. Retry the
+    # exact recorded ID; do not treat it as a new subscription upload.
+    for video in chan["failed"]:
+        if video in failed and video not in observed and VIDEO_ID.fullmatch(video):
+            fresh.append({"id": video, "title": video, "tab": "videos"})
+    fresh = fill_pick_metadata(chan, fresh)
     fresh.reverse()  # oldest first, so files appear in the order they were published
     results = fetch(fresh, chan, settings) if fresh else []
     good, bad = record(key, results, counted_as_new=True)
@@ -611,6 +656,8 @@ def check_channel(key: str, settings: dict) -> Tuple[int, int]:
         if key in data["channels"]:
             now = data["channels"][key]
             now["seen"] += [video for video in skipped if video not in now["seen"]]
+            for video in [*skipped, *already_downloaded]:
+                now["failed"].pop(video, None)
             now["last_check"] = int(time.time())
     return good, bad
 
@@ -807,23 +854,82 @@ def cmd_remove(args, settings) -> int:
     return 0
 
 
+def stagger_groups(data: dict, settings: dict) -> dict:
+    """Keep stable groups of daily subscriptions, filling the smallest group on add.
+
+    Store just the schedule alongside the subscription history. Removing a channel
+    does not shift other channels; switching its interval removes it from the daily
+    groups. Paused channels retain their assigned group until resumed.
+    """
+    daily = {key for key, chan in data["channels"].items()
+             if parse_interval(opt(chan, settings, "every")) == 86400}
+    schedule = data.setdefault("hourly_stagger", {})
+    groups = schedule.setdefault("groups", {})
+    for key, group in list(groups.items()):
+        if key not in daily or not isinstance(group, int) or not 0 <= group < STAGGER_HOURS:
+            del groups[key]
+    counts = [0] * STAGGER_HOURS
+    for group in groups.values():
+        counts[group] += 1
+    for key in sorted(daily - groups.keys()):
+        group = min(range(STAGGER_HOURS), key=lambda i: (counts[i], i))
+        groups[key] = group
+        counts[group] += 1
+    return schedule
+
+
+def stagger_due(data: dict, settings: dict, now: float) -> List[str]:
+    """Reserve at most one daily group per elapsed hour, even after sleep.
+
+    Called under both the run lock and the saved-state lock. The cursor advances
+    only when a group has been reserved, so skipped launchd wakes do not bunch
+    together or permanently starve a particular group. Ordinary non-daily
+    subscriptions retain their due interval.
+    """
+    schedule = stagger_groups(data, settings)
+    group = None
+    last_group_at = schedule.get("last_group_at")
+    # First activation waits until the next top of hour, not the next quarter-hour.
+    if (last_group_at is None and datetime.fromtimestamp(now).minute < 15) or (
+            last_group_at is not None and now - last_group_at >= HOUR_SECONDS - 60):
+        group = int(schedule.get("next_group", 0)) % STAGGER_HOURS
+        schedule["next_group"] = (group + 1) % STAGGER_HOURS
+        schedule["last_group_at"] = int(now)
+    keys = []
+    for key, chan in data["channels"].items():
+        if chan.get("paused"):
+            continue
+        if key in schedule["groups"]:
+            if group is not None and schedule["groups"][key] == group:
+                keys.append(key)
+        elif now - (chan.get("last_check") or 0) >= parse_interval(opt(chan, settings, "every")) - 60:
+            keys.append(key)
+    return keys
+
+
 def cmd_check(args, settings) -> int:
-    with saved(write=False) as data:
-        if args.channel:
-            keys = [find(data, args.channel)[0]]
-        else:
-            keys = [k for k, c in data["channels"].items() if not c.get("paused")]
-        if args.due:
-            now = time.time()
-            keys = [k for k in keys if now - (data["channels"][k].get("last_check") or 0)
-                    >= parse_interval(opt(data["channels"][k], settings, "every")) - 60]
-        names = {k: data["channels"][k]["name"] for k in keys}
-    if not keys:
-        if not args.due:
-            print("No channels to check.")
-        return 0
-    total_good = total_bad = 0
+    if args.staggered and (args.channel or not args.due):
+        raise Problem("The hourly schedule checks groups automatically. Use check [channel] for a manual check.")
+    # Select due work *after* acquiring the download lock, so a wake during a
+    # manual run cannot reserve a group or select stale state.
     with one_run_at_a_time(quiet=args.due):
+        with saved(write=args.staggered) as data:
+            if args.staggered:
+                keys = stagger_due(data, settings, time.time())
+            elif args.channel:
+                keys = [find(data, args.channel)[0]]
+            else:
+                keys = [k for k, c in data["channels"].items() if not c.get("paused")]
+            if args.due and not args.staggered:
+                now = time.time()
+                keys = [k for k in keys if now - (data["channels"][k].get("last_check") or 0)
+                        >= parse_interval(opt(data["channels"][k], settings, "every")) - 60]
+            names = {k: data["channels"][k]["name"] for k in keys}
+        if not keys:
+            if not args.due:
+                print("No channels to check.")
+            return 0
+        total_good = total_bad = 0
         for key in keys:
             try:
                 good, bad = check_channel(key, settings)
@@ -836,7 +942,7 @@ def cmd_check(args, settings) -> int:
             if not args.due or good or bad:
                 print(f"{names[key]}: " + (f"{good} new video(s) downloaded" if good else "nothing new")
                       + (f", {bad} failed (will be tried again)" if bad else ""), flush=True)
-    return 1 if total_bad else 0
+        return 1 if total_bad else 0
 
 
 def when(entry: dict) -> str:
@@ -927,13 +1033,38 @@ def cmd_videos(args, settings) -> int:
     return 0
 
 
+def fill_pick_metadata(chan: dict, entries: List[dict]) -> List[dict]:
+    """Fill exact-ID picks from recent channel uploads, including Shorts.
+
+    The initial listing only needs one entry for exact IDs. Search a bounded
+    recent window when title metadata is missing; a listing failure must not
+    prevent an explicitly requested ID from being downloaded.
+    """
+    missing = {entry["id"] for entry in entries if entry["title"] == entry["id"]}
+    if not missing:
+        return entries
+    found = {}
+    for tab in ("videos", "shorts", "live"):
+        try:
+            _, listed = listing(chan["address"], tab, BASELINE)
+        except Problem:
+            continue
+        for entry in listed:
+            if entry["id"] in missing:
+                found[entry["id"]] = entry
+                missing.remove(entry["id"])
+        if not missing:
+            break
+    return [found.get(entry["id"], entry) for entry in entries]
+
+
 def cmd_get(args, settings) -> int:
     with saved(write=False) as data:
         key, chan = find(data, args.channel)
     if not (args.picks or args.search or args.since or args.until or args.all or args.latest):
         raise Problem("Say which videos: numbers from `run --channels videos` (3, 5-8), video IDs or links, "
                       "--latest N, --search TEXT, --since DATE, --until DATE or --all.")
-    chosen = choose(entries_for(chan, args), args)
+    chosen = fill_pick_metadata(chan, choose(entries_for(chan, args), args))
     got = {item["id"] for item in chan["downloaded"]}
     todo = [entry for entry in chosen if args.again or entry["id"] not in got]
     todo.reverse()  # oldest first
@@ -972,12 +1103,35 @@ def schedule_state() -> str:
 
 def cmd_schedule(args, settings) -> int:
     domain, path = f"gui/{os.getuid()}", agent_file()
+    if args.staggered is not None and args.action != "on":
+        raise Problem("Use --staggered or --no-staggered with schedule on.")
     if args.action == "status":
         print(f"Background check: {schedule_state()}")
         if path.exists():
-            print(f"  It wakes every {TICK // 60} minutes and looks only at channels whose own interval has passed.")
+            with path.open("rb") as handle:
+                plist = plistlib.load(handle)
+            if "--staggered" in plist.get("ProgramArguments", []):
+                print("  Daily subscriptions are spread over 24 hourly groups; only one group can run per hour.")
+                print("  Other intervals are checked every 15 minutes as before.")
+                with saved(write=False) as data:
+                    schedule = stagger_groups(data, settings)
+                    counts = [sum(group == i for group in schedule["groups"].values()) for i in range(STAGGER_HOURS)]
+                    print(f"  {sum(counts)} daily subscriptions, {min(counts)}–{max(counts)} in each group.")
+            elif "StartCalendarInterval" in plist:
+                print(f"  Calendar trigger: {plist['StartCalendarInterval']}")
+            else:
+                print(f"  It wakes every {plist.get('StartInterval', TICK) // 60} minutes and looks only at channels whose own interval has passed.")
             print(f"  Its output: {Path.home() / 'Library/Logs/video-skill-channels.log'}")
         return 0
+    if args.action == "on" and args.staggered is not None:
+        local = local_settings_file()
+        data = json.loads(local.read_text(encoding="utf-8")) if local.exists() else {}
+        data.setdefault("channels", {})["hourly_stagger"] = args.staggered
+        temp = local.with_name(local.name + ".tmp")
+        temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        temp.replace(local)
+        settings["channels"]["hourly_stagger"] = args.staggered
+    staggered = bool(settings["channels"].get("hourly_stagger"))
     subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
     if args.action == "off":
         path.unlink(missing_ok=True)
@@ -987,12 +1141,14 @@ def cmd_schedule(args, settings) -> int:
     plist = {
         "Label": LABEL,
         "ProgramArguments": [str(python.resolve() if python.exists() else Path(sys.executable).resolve()), "-B",
-                             str(Path(__file__).resolve()), "check", "--due"],
+                             str(Path(__file__).resolve()), "check", "--due"] + (["--staggered"] if staggered else []),
         "EnvironmentVariables": {"PATH": f"{BASE / '.runtime/env/bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
                                  "TMPDIR": str(runtime_dir() / "tmp"), "XDG_CACHE_HOME": str(runtime_dir() / "cache"),
                                  "PYTHONDONTWRITEBYTECODE": "1"},
-        "StartInterval": TICK,
-        "RunAtLoad": True,
+        **({"StartCalendarInterval": [{"Minute": minute} for minute in range(0, 60, 15)]}
+           if staggered else {"StartInterval": TICK}),
+        # Do not immediately start a download just because hourly scheduling was restored.
+        "RunAtLoad": not staggered,
         "ProcessType": "Background",
         "StandardOutPath": str(Path.home() / "Library/Logs/video-skill-channels.log"),
         "StandardErrorPath": str(Path.home() / "Library/Logs/video-skill-channels.log"),
@@ -1003,8 +1159,11 @@ def cmd_schedule(args, settings) -> int:
     started = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
     if started.returncode != 0:
         raise Problem(f"macOS would not start the background check: {started.stderr.strip() or started.stdout.strip()}")
-    print(f"Background check is on: it wakes every {TICK // 60} minutes while this Mac is awake and downloads "
-          "new videos from each channel at that channel's own interval.")
+    if staggered:
+        print("Background check is on: daily subscriptions are spread across 24 hourly groups. Other intervals are checked every 15 minutes.")
+    else:
+        print(f"Background check is on: it wakes every {TICK // 60} minutes while this Mac is awake and downloads "
+              "new videos from each channel at that channel's own interval.")
     return 0
 
 
@@ -1055,6 +1214,7 @@ def build_parser() -> argparse.ArgumentParser:
     check = commands.add_parser("check")
     check.add_argument("channel", nargs="?")
     check.add_argument("--due", action="store_true")
+    check.add_argument("--staggered", action="store_true", help=argparse.SUPPRESS)
     videos = commands.add_parser("videos", parents=[picking])
     videos.add_argument("channel")
     videos.add_argument("--limit", type=int)
@@ -1063,7 +1223,10 @@ def build_parser() -> argparse.ArgumentParser:
     get.add_argument("picks", nargs="*")
     get.add_argument("--list", action="store_true", help="only show what would be downloaded")
     get.add_argument("--again", action="store_true", help="download even if it was downloaded before")
-    commands.add_parser("schedule").add_argument("action", choices=("on", "off", "status"))
+    schedule = commands.add_parser("schedule")
+    schedule.add_argument("action", choices=("on", "off", "status"))
+    schedule.add_argument("--staggered", action=argparse.BooleanOptionalAction, default=None,
+                          help="with on: distribute daily subscriptions over 24 hourly groups")
     commands.add_parser("log").add_argument("--lines", type=int, default=30)
     return parser
 
