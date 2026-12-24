@@ -167,6 +167,25 @@ class Subscriptions(unittest.TestCase):
         self.assertEqual(self.fetched[-1],["video000002"])
         self.assertFalse(self.chan()["failed"])
 
+    def test_failure_report_and_confirmed_exact_skip(self):
+        self.run_cmd("add","@some")
+        key=next(iter(json.loads(channels.state_file().read_text())["channels"]))
+        entry=video(4,"Example episode",_failure_reason="Network connection or timeout")
+        for _ in range(3):
+            channels.record(key,[(entry,False,[])],True)
+        rows=json.loads(self.run_cmd("failures","--json"))
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows[0]["video_id"],rows[0]["attempts"],rows[0]["reason"]),("video000004",3,"Network connection or timeout"))
+        self.run_cmd("skip-failed","some","video000004")
+        self.assertIn("video000004",self.chan()["failed"])
+        self.run_cmd("skip-failed","some","video000004","--confirm")
+        self.assertNotIn("video000004",self.chan()["failed"])
+        self.assertIn("video000004",self.chan()["seen"])
+        self.assertEqual(json.loads(self.run_cmd("failures","--json")),[])
+        self.online=[video(4)]+self.online
+        self.assertIn("nothing new",self.run_cmd("check"))
+        self.assertEqual(self.chan()["skipped_failed"]["video000004"]["reason"],"Network connection or timeout")
+
     def test_failed_manual_baseline_and_older_ids_are_retried(self):
         self.run_cmd("add", "@some")
         self.failing = {"video000002", "oldvideo001"}
@@ -577,6 +596,16 @@ class YouTubeThumbnails(unittest.TestCase):
                 self.assertFalse(channels.save_youtube_thumbnail(video, "abcd1234567", root / "other"))
                 self.assertFalse(channels.save_youtube_thumbnail(root / "audio.mp3", "abcd1234567", root))
             self.assertEqual(set(root.iterdir()), {video, thumb})
+
+    def test_failure_reasons_do_not_echo_private_error_text(self):
+        for raw,expected in [
+            ("ERROR: Unable to download video: [Errno 9] Bad file descriptor /private/path","Storage or NAS write failed"),
+            ("ERROR: Sign in to confirm your age","YouTube requires age verification"),
+            ("ERROR: HTTP Error 429: Too Many Requests","YouTube rate limit (HTTP 429)"),
+            ("ERROR: unable to download webpage: timed out","Network connection or timeout"),
+            ("ERROR: video has been removed","Video unavailable or removed"),
+        ]:
+            self.assertEqual(channels.download_failure(raw,1),expected)
 
     def test_staged_nas_retry_reuses_finished_file(self):
         with tempfile.TemporaryDirectory() as d:

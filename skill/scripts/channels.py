@@ -67,6 +67,7 @@ BASELINE = 50  # videos per tab taken as "already there" when a channel is set u
 LOOK = 15  # newest videos per tab compared at each check
 RETRY_FAST_TRIES = 5  # after these, retry at most daily; never forget a failed video
 RETRY_LIMIT = 3  # extra failed videos per background wake, separate from normal group
+REPORT_FAILURES = 3  # ask the person after three unsuccessful attempts
 KEEP_HISTORY = 300
 DEFAULTS = {"every": "1h", "folder": "{downloads}/{channel}", "filename": "{title}", "quality": None,
             "shorts": False, "live": False, "audio": False}
@@ -664,6 +665,53 @@ def publish_staged(source: Path, folder: Path, video: str, expected: str) -> Pat
                 destination.unlink()
 
 
+def download_failure(text: str, code: int) -> str:
+    """Translate downloader errors to actionable, non-secret reasons."""
+    low=text.lower()
+    rules=[
+        (("no space left","disk quota","staging reserve"),"Insufficient local disk space"),
+        (("bad file descriptor","invalid argument","input/output error","read-only file system","nas write did not verify","destination volume is not mounted"),"Storage or NAS write failed"),
+        (("could not copy chrome","cookies database","operation not permitted","permission denied","keychain"),"Browser sign-in or filesystem permission denied"),
+        (("confirm your age","age-restricted","age restricted"),"YouTube requires age verification"),
+        (("confirm you're not a bot","sign in","login required","authentication required"),"YouTube sign-in required"),
+        (("private video","members-only","only available to members","subscriber-only"),"Video is private or members-only"),
+        (("video unavailable","video has been removed","deleted video","not available in your country"),"Video unavailable or removed"),
+        (("http error 429","too many requests","rate limit"),"YouTube rate limit (HTTP 429)"),
+        (("http error 403","forbidden"),"YouTube denied the request (HTTP 403)"),
+        (("http error 416","requested range not satisfiable"),"Download resume range rejected (HTTP 416)"),
+        (("timed out","timeout","connection reset","connection refused","network is unreachable","temporary failure","unable to download webpage"),"Network connection or timeout"),
+        (("ffmpeg","postprocessing","conversion","merge failed"),"Video/audio merge or conversion failed"),
+    ]
+    for needles,reason in rules:
+        if any(needle in low for needle in needles):
+            return reason
+    status=re.search(r"http(?: error)?\s+(\d{3})",low)
+    if status:
+        return f"Video provider returned HTTP {status.group(1)}"
+    return f"Download exited unsuccessfully (code {code}; no specific reason returned)"
+
+
+def run_video(entry: dict, args: List[str]) -> Tuple[int,List[Path]]:
+    """Capture only a bounded error summary instead of storing raw auth logs."""
+    with tempfile.NamedTemporaryFile("r",suffix=".txt",encoding="utf-8") as result, tempfile.TemporaryFile(mode="w+t",encoding="utf-8") as output:
+        env=dict(os.environ,VIDEO_RESULT_FILE=result.name)
+        done=subprocess.run([sys.executable,"-B",str(SCRIPT),f"https://www.youtube.com/watch?v={entry['id']}",*args],env=env,stdout=output,stderr=subprocess.STDOUT)
+        files=[Path(line.strip()) for line in result.read().splitlines() if line.strip()]
+        if done.returncode:
+            output.seek(0)
+            error_lines=[]
+            for line in output:
+                if any(word in line.lower() for word in ("error","failed","warning","denied","unavailable","timed out","sign in")):
+                    error_lines.append(line[:500])
+                    error_lines=error_lines[-30:]
+            entry["_failure_reason"]=download_failure(" ".join(error_lines),done.returncode)
+            print(f"Download failed: {entry['_failure_reason']}",flush=True)
+        else:
+            for path in files:
+                print(f"File: {path}",flush=True)
+        return done.returncode,files
+
+
 def staged_download(entry: dict, chan: dict, args: List[str], folder: Path, reserve: int = 0) -> Tuple[bool,List[Path]]:
     """Reuse a completed local file if publishing it to the destination fails."""
     local = staged_folder(chan, entry)
@@ -683,11 +731,9 @@ def staged_download(entry: dict, chan: dict, args: List[str], folder: Path, rese
             raise OSError("Local staging reserve would be exceeded")
         local_args = list(args)
         local_args[local_args.index("-o")+1] = str(local)
-        with tempfile.NamedTemporaryFile("r", suffix=".txt", encoding="utf-8") as recorded:
-            env = dict(os.environ, VIDEO_RESULT_FILE=recorded.name)
-            code = subprocess.run([sys.executable, "-B", str(SCRIPT), f"https://www.youtube.com/watch?v={entry['id']}", *local_args], env=env).returncode
-            files = [Path(line.strip()) for line in recorded.read().splitlines() if line.strip()]
+        code,files=run_video(entry,local_args)
         if code or not files or any(path.parent.resolve()!=local.resolve() or not path.is_file() or not path.stat().st_size for path in files):
+            entry.setdefault("_failure_reason","Downloader did not produce a complete local file")
             return False,[]
         rows = [{"name":path.name,"size":path.stat().st_size,"sha256":file_hash(path)} for path in files]
         temporary = receipt.with_suffix(".new")
@@ -696,6 +742,9 @@ def staged_download(entry: dict, chan: dict, args: List[str], folder: Path, rese
     try:
         return True,[publish_staged(local/r["name"],folder,entry["id"],r["sha256"]) for r in rows]
     except OSError as error:
+        entry["_failure_reason"]="NAS publication failed; verified local video retained for retry"
+        if "not mounted" in str(error):
+            entry["_failure_reason"]="NAS destination is not mounted; local video retained"
         note(f"{chan['name']}: publication failed for {entry['id']}; finished local file kept for retry ({type(error).__name__}).")
         return False,[]
 
@@ -723,15 +772,12 @@ def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, b
             try:
                 ok,files=staged_download(entry,chan,args,folder,int(settings["channels"].get("stage_min_free_bytes",0)))
             except (OSError,Problem) as error:
+                entry["_failure_reason"]=download_failure(str(error),1)
                 note(f"{chan['name']}: staging unavailable ({type(error).__name__}); will retry.")
                 ok,files=False,[]
             results.append((entry,ok,files))
             continue
-        with tempfile.NamedTemporaryFile("r", suffix=".txt", encoding="utf-8") as record:
-            env = dict(os.environ, VIDEO_RESULT_FILE=record.name)
-            code = subprocess.run([sys.executable, "-B", str(SCRIPT), f"https://www.youtube.com/watch?v={entry['id']}", *args],
-                                  env=env).returncode
-            files = [Path(line.strip()) for line in record.read().splitlines() if line.strip()]
+        code,files=run_video(entry,args)
         results.append((entry, code == 0, files))
     if later:
         downloader = load_downloader()
@@ -760,11 +806,14 @@ def record(key: str, results, counted_as_new: bool) -> Tuple[int, int]:
         if chan is None:
             return 0, 0
         retry_after=chan.setdefault("retry_after",{})
+        details=chan.setdefault("failure_details",{})
         for entry, ok, files in results:
             if ok:
                 good += 1
                 chan["failed"].pop(entry["id"], None)
                 retry_after.pop(entry["id"],None)
+                details.pop(entry["id"],None)
+                chan.get("skipped_failed",{}).pop(entry["id"],None)
                 if chan.get("channel_id") and CHANNEL_ID.fullmatch(chan["channel_id"]) and VIDEO_ID.fullmatch(entry["id"]):
                     cleanup.append(staged_folder(chan,entry))
                 if entry["id"] not in chan["seen"]:
@@ -777,9 +826,13 @@ def record(key: str, results, counted_as_new: bool) -> Tuple[int, int]:
                 bad += 1
                 tries = chan["failed"].get(entry["id"], 0) + 1
                 chan["failed"][entry["id"]] = tries
-                retry_after[entry["id"]]=int(time.time())+(
-                    86400 if tries>=RETRY_FAST_TRIES else TICK*(2**(tries-1)))
-                note(f"{chan['name']}: could not download “{entry['title']}” ({entry['id']}); retry queued (attempt {tries})")
+                now=int(time.time())
+                retry_after[entry["id"]]=now+(86400 if tries>=RETRY_FAST_TRIES else TICK*(2**(tries-1)))
+                previous=details.get(entry["id"],{})
+                reason=entry.get("_failure_reason") or "Download failed; specific reason not returned by downloader"
+                details[entry["id"]]={"title":entry.get("title") or entry["id"],"reason":reason,
+                                      "first":previous.get("first",now),"last":now}
+                note(f"{chan['name']}: could not download “{entry['title']}” ({entry['id']}); {reason}; retry queued (attempt {tries})")
         chan["downloaded"] = chan["downloaded"][-KEEP_HISTORY:]
     # Only discard a local completed file once channel history was saved.
     for directory in cleanup:
@@ -829,6 +882,8 @@ def check_channel(key: str, settings: dict, automatic: bool = False) -> Tuple[in
             now["seen"] += [video for video in skipped if video not in now["seen"]]
             for video in [*skipped, *already_downloaded]:
                 now["failed"].pop(video, None)
+                now.get("failure_details",{}).pop(video,None)
+                now.get("retry_after",{}).pop(video,None)
             now["last_check"] = int(time.time())
     return good, bad, has_new_video(chan, settings, results)
 
@@ -1294,6 +1349,56 @@ def cmd_get(args, settings) -> int:
     return 1 if bad else 0
 
 
+def failure_rows(data: dict, threshold: int) -> List[dict]:
+    rows=[]
+    for key,chan in data["channels"].items():
+        got={x["id"] for x in chan["downloaded"]}
+        for video,tries in chan["failed"].items():
+            if tries<threshold or video in got:
+                continue
+            detail=chan.get("failure_details",{}).get(video,{})
+            rows.append({"channel_key":key,"channel":chan["name"],"video_id":video,"title":detail.get("title",video),
+                         "attempts":tries,"reason":detail.get("reason","Previous failure reason was not recorded"),
+                         "last_failed":detail.get("last"),"retry_after":chan.get("retry_after",{}).get(video)})
+    return sorted(rows,key=lambda r:(r["channel"].casefold(),r["title"].casefold(),r["video_id"]))
+
+
+def cmd_failures(args, settings) -> int:
+    with saved(write=False) as data:
+        rows=failure_rows(data,args.threshold)
+    if args.json:
+        print(json.dumps(rows,ensure_ascii=False))
+    else:
+        for row in rows:
+            print(f"{row['channel']}: {row['title']} [{row['video_id']}] — {row['attempts']} failed; {row['reason']}")
+        print(f"{len(rows)} pending video(s) with at least {args.threshold} failed attempt(s).")
+    return 0
+
+
+def cmd_skip_failed(args, settings) -> int:
+    if not all(VIDEO_ID.fullmatch(video) for video in args.ids):
+        raise Problem("Give the exact video IDs from failures.")
+    with contextlib.ExitStack() as stack:
+        if args.confirm:
+            stack.enter_context(one_run_at_a_time(quiet=False))
+        data=stack.enter_context(saved(write=args.confirm))
+        key,chan=find(data,args.channel)
+        pending=[v for v in dict.fromkeys(args.ids) if v in chan["failed"]]
+        if args.confirm:
+            for video in pending:
+                detail=chan.get("failure_details",{}).pop(video,{})
+                count=chan["failed"].pop(video)
+                chan.get("retry_after",{}).pop(video,None)
+                chan.setdefault("skipped_failed",{})[video]={"title":detail.get("title",video),"reason":detail.get("reason"),"attempts":count,"at":int(time.time())}
+                if video not in chan["seen"]:
+                    chan["seen"].append(video)
+                note(f"{chan['name']}: person skipped failed video {video}")
+        print(f"{chan['name']}: {'skipped' if args.confirm else 'would skip'} {len(pending)} pending video(s). Existing files are untouched.")
+        if not args.confirm:
+            print("Nothing changed; use --confirm only for the approved exact IDs.")
+    return 0
+
+
 def cmd_log(args, settings) -> int:
     path = runtime_dir() / "channels.log"
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
@@ -1443,11 +1548,18 @@ def build_parser() -> argparse.ArgumentParser:
     schedule.add_argument("--staggered", action=argparse.BooleanOptionalAction, default=None,
                           help="with on: distribute daily subscriptions over 24 hourly groups")
     commands.add_parser("log").add_argument("--lines", type=int, default=30)
+    failures=commands.add_parser("failures")
+    failures.add_argument("--threshold",type=int,default=REPORT_FAILURES)
+    failures.add_argument("--json",action="store_true")
+    skip=commands.add_parser("skip-failed")
+    skip.add_argument("channel")
+    skip.add_argument("ids",nargs="+")
+    skip.add_argument("--confirm",action="store_true")
     return parser
 
 
 COMMANDS = {"sidecars": cmd_sidecars, "defaults": cmd_defaults, "add": cmd_add, "list": cmd_list, "set": cmd_set, "remove": cmd_remove, "check": cmd_check,
-            "videos": cmd_videos, "get": cmd_get, "schedule": cmd_schedule, "log": cmd_log}
+            "videos": cmd_videos, "get": cmd_get, "schedule": cmd_schedule, "log": cmd_log, "failures": cmd_failures, "skip-failed": cmd_skip_failed}
 
 
 def main(argv: List[str]) -> int:
