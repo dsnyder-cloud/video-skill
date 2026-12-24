@@ -135,15 +135,37 @@ class Subscriptions(unittest.TestCase):
         self.assertIn("1 new video(s) downloaded", self.run_cmd("check"))
         self.assertEqual(self.fetched, [["video000007"]])
 
-    def test_failures_are_tried_again_then_left(self):
+    def test_failures_stay_pending_with_daily_backoff(self):
         self.run_cmd("add", "@some")
         self.online = [video(4)] + self.online
         self.failing = {"video000004"}
-        for _ in range(channels.GIVE_UP):
+        for _ in range(channels.RETRY_FAST_TRIES):
             self.assertIn("1 failed", self.run_cmd("check"))
             self.assertEqual(self.code, 1)
-        self.assertIn("nothing new", self.run_cmd("check"))
-        self.assertEqual(len(self.fetched), channels.GIVE_UP)
+        self.assertEqual(self.chan()["failed"]["video000004"],channels.RETRY_FAST_TRIES)
+        self.assertGreaterEqual(self.chan()["retry_after"]["video000004"],int(channels.time.time())+86398)
+        self.assertEqual("",self.run_cmd("check","--due"))
+        self.assertEqual(len(self.fetched),channels.RETRY_FAST_TRIES)
+        self.failing.clear()
+        self.assertIn("1 new video(s) downloaded",self.run_cmd("check"))
+        self.assertFalse(self.chan()["failed"])
+        self.assertFalse(self.chan()["retry_after"])
+
+    def test_staggered_retry_due_without_full_channel_check(self):
+        self.run_cmd("add","@some")
+        self.failing={"video000002"}
+        self.run_cmd("get","some","video000002")
+        with channels.saved() as data:
+            key=next(iter(data["channels"]))
+            data["channels"][key]["retry_after"]["video000002"]=1
+            data["hourly_stagger"]={"groups":{key:0},"last_group_at":int(channels.time.time()),"next_group":1}
+        self.settings["channels"]["every"]="1d"
+        self.failing.clear()
+        self.online=[video(10)]+self.online
+        out=self.run_cmd("check","--due","--staggered")
+        self.assertIn("retry 1 succeeded",out)
+        self.assertEqual(self.fetched[-1],["video000002"])
+        self.assertFalse(self.chan()["failed"])
 
     def test_failed_manual_baseline_and_older_ids_are_retried(self):
         self.run_cmd("add", "@some")
@@ -555,6 +577,44 @@ class YouTubeThumbnails(unittest.TestCase):
                 self.assertFalse(channels.save_youtube_thumbnail(video, "abcd1234567", root / "other"))
                 self.assertFalse(channels.save_youtube_thumbnail(root / "audio.mp3", "abcd1234567", root))
             self.assertEqual(set(root.iterdir()), {video, thumb})
+
+    def test_staged_nas_retry_reuses_finished_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            folder=root/"NAS"
+            chan={"name":"Example","channel_id":CHANNEL,"folder":str(folder)}
+            settings={"download_folder":str(folder),"channels":dict(channels.DEFAULTS,stage_downloads=True)}
+            calls=[]
+            def finish(argv,env,**kw):
+                calls.append(argv)
+                stage=Path(argv[argv.index("-o")+1])
+                movie=stage/"Video.mp4"
+                movie.write_bytes(b"finished video")
+                Path(env["VIDEO_RESULT_FILE"]).write_text(str(movie)+"\n")
+                return argparse.Namespace(returncode=0)
+            with patch.dict(os.environ,{"VIDEO_CHANNELS_RUNTIME":str(root/"runtime")}), patch.object(channels.subprocess,"run",finish), patch.object(channels,"save_youtube_thumbnail"):
+                with patch.object(channels,"publish_staged",side_effect=OSError("NAS write failed")):
+                    result=channels.fetch([video(1)],chan,settings)
+                    self.assertFalse(result[0][1])
+                result=channels.fetch([video(1)],chan,settings)
+                self.assertTrue(result[0][1])
+                self.assertEqual(len(calls),1)
+                self.assertEqual(result[0][2][0].read_bytes(),b"finished video")
+                self.assertTrue((channels.staged_folder(chan,video(1))/"finished.json").exists())
+
+    def test_staged_publication_preserves_existing_and_verifies_close_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d); source=base/"Video.mp4";source.write_bytes(b"new video")
+            folder=base/"NAS";folder.mkdir(); existing=folder/source.name;existing.write_bytes(b"original")
+            def close_error(src,dst):
+                Path(dst).write_bytes(Path(src).read_bytes())
+                raise OSError("NAS close failed")
+            with patch.object(channels.shutil,"copyfile",close_error):
+                actual=channels.publish_staged(source,folder,"video000001",channels.file_hash(source))
+            self.assertNotEqual(actual,existing)
+            self.assertEqual(existing.read_bytes(),b"original")
+            self.assertEqual(actual.read_bytes(),b"new video")
+            self.assertEqual(channels.publish_staged(source,folder,"video000001",channels.file_hash(source)),actual)
 
     def test_fetch_default_optout_and_failed_download(self):
         with tempfile.TemporaryDirectory() as d:
