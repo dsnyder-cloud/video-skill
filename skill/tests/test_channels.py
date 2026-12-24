@@ -472,7 +472,7 @@ class AfterDownload(unittest.TestCase):
                 events.append("thumbnail")
             with patch.object(channels.subprocess, "run", finish), patch.object(channels, "note"), \
                     patch.object(channels, "save_youtube_thumbnail", artwork), \
-                    patch.object(channels, "published_dates", return_value={}), patch.object(channels, "watch_date", return_value=None):
+                    patch.object(channels, "published_metadata", return_value={}), patch.object(channels, "watch_metadata", return_value={}):
                 with redirect_stdout(io.StringIO()):
                     channels.fetch([video(1), video(2)], chan, settings)
                 self.assertEqual(events, ["video", "video", "thumbnail", "thumbnail", "hook"])
@@ -514,14 +514,15 @@ class ReleaseDates(unittest.TestCase):
             row = {"file": str(movie), "id": "abcd1234567", "title": "A & B"}
             chan = {"channel_id": CHANNEL, "name": "Example <Show>"}
             side = movie.with_suffix(".nfo")
-            with patch.object(channels, "published_dates", return_value={row["id"]: "2025-10-02"}):
+            with patch.object(channels, "published_metadata", return_value={row["id"]: {"date": "2025-10-02", "description": "A & B <show>\n第二行"}}):
                 self.assertEqual(channels.release_sidecars(chan, [row]), (1, 0))
                 root = channels.ET.parse(side).getroot()
                 self.assertEqual(root.findtext("aired"), "2025-10-02")
                 self.assertEqual(root.findtext("title"), row["title"])
+                self.assertEqual(root.findtext("plot"), "A & B <show>\n第二行")
                 self.assertEqual(root.findtext("uniqueid"), row["id"])
                 self.assertEqual(root.findtext("datesource"), "youtube_published")
-            with patch.object(channels, "published_dates", return_value={}), patch.object(channels, "watch_date", return_value=None):
+            with patch.object(channels, "published_metadata", return_value={}), patch.object(channels, "watch_metadata", return_value={}):
                 self.assertEqual(channels.release_sidecars(chan, [row]), (0, 0))
                 side.unlink()
                 self.assertEqual(channels.release_sidecars(chan, [row]), (1, 0))
@@ -537,7 +538,7 @@ class ReleaseDates(unittest.TestCase):
                 movie.touch()
                 Path(env["VIDEO_RESULT_FILE"]).write_text(str(movie) + "\n")
                 return argparse.Namespace(returncode=0)
-            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "save_youtube_thumbnail"), patch.object(channels, "published_dates", return_value={}), patch.object(channels, "watch_date", return_value=None):
+            with patch.object(channels.subprocess, "run", finish), patch.object(channels, "save_youtube_thumbnail"), patch.object(channels, "published_metadata", return_value={}), patch.object(channels, "watch_metadata", return_value={}):
                 with redirect_stdout(io.StringIO()):
                     channels.fetch([video(1)], chan, settings)
                     self.assertFalse(movie.with_suffix(".nfo").exists())
@@ -550,14 +551,43 @@ class ReleaseDates(unittest.TestCase):
     def test_watch_publication_date(self):
         page = b'"videoId":"abcdefghijk"<meta itemprop="datePublished" content="2025-12-30T23:40:00-08:00">'
         with patch.object(channels, "urlopen", return_value=io.BytesIO(page)):
-            self.assertEqual(channels.watch_date("abcdefghijk"), "2025-12-31")
+            self.assertEqual(channels.watch_metadata("abcdefghijk")["date"], "2025-12-31")
         with patch.object(channels, "urlopen", return_value=io.BytesIO(page)):
-            self.assertIsNone(channels.watch_date("12345678901"))
+            self.assertEqual(channels.watch_metadata("12345678901"), {})
+
+    def test_watch_description_requires_matching_player_video(self):
+        player = {"videoDetails": {"videoId": "abcdefghijk", "shortDescription": "A & B\nLine 2"}}
+        page = ("var ytInitialPlayerResponse = " + json.dumps(player) + ";").encode()
+        with patch.object(channels, "urlopen", return_value=io.BytesIO(page)):
+            self.assertEqual(channels.watch_metadata("abcdefghijk")["description"], "A & B\nLine 2")
+        page = b'{"videoId":"12345678901"}' + page
+        with patch.object(channels, "urlopen", return_value=io.BytesIO(page)):
+            self.assertIsNone(channels.watch_metadata("12345678901")["description"])
+
+    def test_description_fallback_and_existing_nfo_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            movie = Path(d) / "Test 2025-10-01.mp4"
+            movie.touch()
+            row = {"file": str(movie), "id": "abcd1234567", "title": "Example"}
+            chan = {"channel_id": CHANNEL, "name": "Example"}
+            side = movie.with_suffix(".nfo")
+            with patch.object(channels, "published_metadata", return_value={row["id"]: {"date": "2025-10-02"}}), \
+                    patch.object(channels, "watch_metadata", return_value={"description": "Text & <tag>\x00\nNext"}) as watch:
+                self.assertEqual(channels.release_sidecars(chan, [row]), (1, 0))
+                self.assertEqual(channels.ET.parse(side).findtext("plot"), "Text & <tag>\nNext")
+                raw = side.read_bytes()
+                self.assertEqual(channels.release_sidecars(chan, [row]), (0, 0))
+                self.assertEqual(side.read_bytes(), raw)
+                self.assertEqual(watch.call_count, 1)
+            side.unlink()
+            with patch.object(channels, "published_metadata", return_value={}), patch.object(channels, "watch_metadata", return_value={}):
+                self.assertEqual(channels.release_sidecars(chan, [row]), (1, 0))
+                self.assertIsNone(channels.ET.parse(side).find("plot"))
 
     def test_utc(self):
-        feed = b'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015"><entry><yt:videoId>abcd1234567</yt:videoId><published>2026-10-03T22:05:01-07:00</published></entry></feed>'
+        feed = b'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/"><entry><yt:videoId>abcd1234567</yt:videoId><published>2026-10-03T22:05:01-07:00</published><media:group><media:description>First &amp; second</media:description></media:group></entry></feed>'
         with patch.object(channels, "urlopen", return_value=io.BytesIO(feed)):
-            self.assertEqual(channels.published_dates(CHANNEL), {"abcd1234567": "2026-10-04"})
+            self.assertEqual(channels.published_metadata(CHANNEL), {"abcd1234567": {"date": "2026-10-04", "description": "First & second"}})
 
 
 class YouTubeThumbnails(unittest.TestCase):

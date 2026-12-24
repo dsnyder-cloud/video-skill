@@ -123,7 +123,7 @@ get a thumbnail. Set `"youtube_thumbnails": false` inside `channels` in `setting
 to opt out.
 
 With `"release_nfo": true` in the same settings object, finished MP4 downloads also receive
-a same-stem episode NFO (for example, `video.nfo`) with the title, channel and release date.
+a same-stem episode NFO (for example, `video.nfo`) with the title, channel, release date and source video description (as the standard `<plot>` field, when available).
 The date is YouTube's UTC publication date from the feed or watch page, or the upload date
 at the end of a dated filename when publication metadata is unavailable. This can differ
 from a local calendar date or the date a podcast first aired elsewhere.

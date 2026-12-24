@@ -342,47 +342,80 @@ def load_downloader():
     return module
 
 
-def published_dates(channel_id: str) -> Dict[str, str]:
-    """Exact UTC publication dates, never the tab's approximate relative times."""
+def published_metadata(channel_id: str) -> Dict[str, dict]:
+    """Publication day and creator-written description from the exact channel feed."""
     if not CHANNEL_ID.fullmatch(channel_id):
         return {}
     try:
         url = "https://www.youtube.com/feeds/videos.xml?channel_id=" + channel_id
         with urlopen(url, timeout=12) as response:
             feed = ET.fromstring(response.read(2_000_000))
-        dates = {}
+        entries = {}
         for entry in feed.findall("{http://www.w3.org/2005/Atom}entry"):
-            video = entry.findtext("{http://www.youtube.com/xml/schemas/2015}videoId")
+            video = entry.findtext("{http://www.youtube.com/xml/schemas/2015}videoId") or ""
+            if not VIDEO_ID.fullmatch(video):
+                continue
             stamp = entry.findtext("{http://www.w3.org/2005/Atom}published")
-            if video and stamp:
-                dates[video] = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).date().isoformat()
-        return dates
+            description = entry.findtext("{http://search.yahoo.com/mrss/}group/{http://search.yahoo.com/mrss/}description")
+            date = None
+            if stamp:
+                try:
+                    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    if parsed.tzinfo:
+                        date = parsed.astimezone(timezone.utc).date().isoformat()
+                except ValueError:
+                    pass
+            entries[video] = {"date": date, "description": description}
+        return entries
     except (OSError, ValueError, ET.ParseError, HTTPException):
         return {}
 
 
-def watch_date(video_id: str) -> Optional[str]:
-    """Older uploads can fall out of the channel feed. Require a matching video ID."""
+def watch_metadata(video_id: str) -> dict:
+    """Read metadata only; never download media or take descriptions of other videos."""
     if not VIDEO_ID.fullmatch(video_id):
-        return None
+        return {}
     try:
         with urlopen("https://www.youtube.com/watch?v=" + video_id, timeout=12) as response:
             page = response.read(4_000_000).decode("utf-8", "replace")
-        if ('"videoId":"' + video_id + '"') not in page:
-            return None
+        if not re.search(r'"videoId"\s*:\s*"' + re.escape(video_id) + r'"', page):
+            return {}
+        description = None
+        # Use the player response's own exact video identity, not page snippets,
+        # recommendations, comments, or search results.
+        for match in re.finditer(r'\bytInitialPlayerResponse\s*=\s*', page):
+            try:
+                player, _ = json.JSONDecoder().raw_decode(page, match.end())
+                details = player.get("videoDetails") or {}
+                if details.get("videoId") == video_id:
+                    description = details.get("shortDescription")
+                    break
+            except (ValueError, AttributeError):
+                continue
+        date = None
         stamp = re.search(r'<meta itemprop="datePublished" content="([^"]+)"', page)
         if stamp:
-            value = datetime.fromisoformat(stamp[1].replace("Z", "+00:00"))
-            if value.tzinfo:
-                return value.astimezone(timezone.utc).date().isoformat()
+            try:
+                value = datetime.fromisoformat(stamp[1].replace("Z", "+00:00"))
+                if value.tzinfo:
+                    date = value.astimezone(timezone.utc).date().isoformat()
+            except ValueError:
+                pass
+        return {"date": date, "description": description}
     except (OSError, ValueError, HTTPException):
-        pass
-    return None
+        return {}
+
+
+def xml_text(value) -> str:
+    """Keep text, including newlines, but reject illegal XML 1.0 code points."""
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", "", value)
 
 
 def release_sidecars(chan: dict, rows: list) -> Tuple[int, int]:
-    """Create only missing episode NFOs. A video stays downloaded if its metadata fails."""
-    dates = None
+    """Create missing episode NFOs, including the source description as plot when available."""
+    metadata = None
     made = errors = 0
     for row in rows:
         if not row.get("file"):
@@ -392,9 +425,15 @@ def release_sidecars(chan: dict, rows: list) -> Tuple[int, int]:
         try:
             if video.suffix.lower() != ".mp4" or not video.is_file() or dest.exists():
                 continue
-            if dates is None:
-                dates = published_dates(chan["channel_id"])
-            date = dates.get(row["id"]) or watch_date(row["id"])
+            if metadata is None:
+                metadata = published_metadata(chan["channel_id"])
+            info = metadata.get(row["id"], {})
+            date = info.get("date")
+            description = xml_text(info.get("description")).strip()
+            if not date or not description:
+                watched = watch_metadata(row["id"])
+                date = date or watched.get("date")
+                description = description or xml_text(watched.get("description")).strip()
             source = "youtube_published"
             if not date:
                 match = re.search(r"(\d{4}-\d{2}-\d{2})(?: \[[\w-]{11}\])?$", video.stem)
@@ -405,7 +444,9 @@ def release_sidecars(chan: dict, rows: list) -> Tuple[int, int]:
             root = ET.Element("episodedetails")
             for field, value in (("title", row["title"]), ("showtitle", chan["name"]), ("aired", date),
                                  ("premiered", date), ("datesource", source)):
-                ET.SubElement(root, field).text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
+                ET.SubElement(root, field).text = xml_text(value)
+            if description:
+                ET.SubElement(root, "plot").text = description
             ET.SubElement(root, "uniqueid", type="youtube", default="true").text = row["id"]
             raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
             ET.fromstring(raw)
