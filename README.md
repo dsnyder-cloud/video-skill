@@ -90,7 +90,11 @@ Optionally set `"after_download": ["/path/to/local-catalog-refresh"]` in the sam
 settings object. The command is run once per successful batch of new videos, after
 conversion and sidecars, with `VIDEO_CHANNEL_FOLDER` set to that channel’s folder.
 Failed or empty batches and audio-only downloads do not trigger it. A notification
-failure never retries a video.
+failure never retries a video. For one generic notification after the whole check
+or manual download batch (rather than per channel), set `"after_batch": ["/path/to/local-notification"]`
+in the same local settings. It runs once only when at least one new video was
+successfully saved, after catalog refreshes, and receives no title or filename
+arguments. Audio-only, failed and empty batches never notify.
 
 ## Settings
 

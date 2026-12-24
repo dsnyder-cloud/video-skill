@@ -519,6 +519,27 @@ def save_youtube_thumbnail(video: Path, video_id: str, folder: Path) -> bool:
                 temp.unlink()
 
 
+def has_new_video(chan: dict, settings: dict, results) -> bool:
+    """Successful downloader results contain actual new files, not skipped videos."""
+    if opt(chan, settings, "audio"):
+        return False
+    try:
+        folder = folder_of(chan, settings).resolve()
+    except (OSError, RuntimeError):
+        return False
+    for _, ok, files in results:
+        if not ok:
+            continue
+        for path in files:
+            try:
+                if (path.suffix.lower() in THUMB_VIDEO_EXTS and path.is_file() and not path.is_symlink()
+                        and path.resolve().is_relative_to(folder)):
+                    return True
+            except (OSError, RuntimeError):
+                continue
+    return False
+
+
 def after_download(chan: dict, settings: dict, results) -> None:
     """Optionally ask a local catalog to refresh once per completed video batch.
 
@@ -533,9 +554,7 @@ def after_download(chan: dict, settings: dict, results) -> None:
         return
     try:
         folder = folder_of(chan, settings)
-        if not any(ok and any(path.suffix.lower() in THUMB_VIDEO_EXTS and path.is_file()
-                             and not path.is_symlink() and path.resolve().is_relative_to(folder.resolve())
-                             for path in files) for _, ok, files in results):
+        if not has_new_video(chan, settings, results):
             return
         result = subprocess.run(command, env=dict(os.environ, VIDEO_CHANNEL_FOLDER=str(folder)), timeout=90)
         if result.returncode:
@@ -546,6 +565,31 @@ def after_download(chan: dict, settings: dict, results) -> None:
         # A log failure on a full/offline drive is no reason to lose a successful download.
         with contextlib.suppress(OSError):
             note(f"Post-download catalog refresh unavailable ({type(error).__name__}); videos retained.")
+
+
+def after_batch(settings: dict, changed: bool) -> None:
+    """Send one optional, generic notification when a subscription batch added video.
+
+    This is independent of per-channel catalog refreshes. Never send filenames,
+    channel names or title text. Notification failures never cause redownloads.
+    """
+    command = settings["channels"].get("after_batch")
+    if not changed or not command:
+        return
+    if not isinstance(command, list) or not all(isinstance(arg, str) for arg in command) or not command[0]:
+        print("Channel after_batch must be a command argument list in local settings.", file=sys.stderr)
+        return
+    try:
+        env = dict(os.environ)
+        env.pop("VIDEO_CHANNEL_FOLDER", None)
+        result = subprocess.run(command, env=env, capture_output=True, timeout=90)
+        if result.returncode:
+            note(f"Post-batch notification failed ({result.returncode}); videos retained.")
+        else:
+            note("Post-batch notification completed.")
+    except (OSError, subprocess.SubprocessError) as error:
+        with contextlib.suppress(OSError):
+            note(f"Post-batch notification unavailable ({type(error).__name__}); videos retained.")
 
 
 def fetch(entries: List[dict], chan: dict, settings: dict) -> List[Tuple[dict, bool, List[Path]]]:
@@ -622,7 +666,7 @@ def record(key: str, results, counted_as_new: bool) -> Tuple[int, int]:
     return good, bad
 
 
-def check_channel(key: str, settings: dict) -> Tuple[int, int]:
+def check_channel(key: str, settings: dict) -> Tuple[int, int, bool]:
     with saved(write=False) as data:
         chan = json.loads(json.dumps(data["channels"][key]))
     seen, fresh, skipped = set(chan["seen"]), [], []
@@ -659,7 +703,7 @@ def check_channel(key: str, settings: dict) -> Tuple[int, int]:
             for video in [*skipped, *already_downloaded]:
                 now["failed"].pop(video, None)
             now["last_check"] = int(time.time())
-    return good, bad
+    return good, bad, has_new_video(chan, settings, results)
 
 
 # ---------------------------------------------------------------- commands
@@ -807,7 +851,9 @@ def cmd_add(args, settings) -> int:
         newest = [entry for entry in entries if entry["tab"] == "videos" and wanted(entry, chan)][: args.latest]
         newest.reverse()
         with one_run_at_a_time(quiet=False):
-            good, bad = record(key, fetch(newest, chan, settings), counted_as_new=False)
+            results = fetch(newest, chan, settings)
+            good, bad = record(key, results, counted_as_new=False)
+            after_batch(settings, has_new_video(chan, settings, results))
         print(f"\nDownloaded {good} of its newest videos" + (f"; {bad} failed" if bad else "") + ".")
         return 1 if bad else 0
     print("Nothing old was downloaded. For older videos: run --channels videos / get.")
@@ -930,18 +976,21 @@ def cmd_check(args, settings) -> int:
                 print("No channels to check.")
             return 0
         total_good = total_bad = 0
+        changed = False
         for key in keys:
             try:
-                good, bad = check_channel(key, settings)
+                good, bad, channel_changed = check_channel(key, settings)
             except Problem as problem:
                 print(f"✗ {names[key]}: {problem}")
                 note(f"{names[key]}: {problem}")
                 total_bad += 1
                 continue
             total_good, total_bad = total_good + good, total_bad + bad
+            changed = changed or channel_changed
             if not args.due or good or bad:
                 print(f"{names[key]}: " + (f"{good} new video(s) downloaded" if good else "nothing new")
                       + (f", {bad} failed (will be tried again)" if bad else ""), flush=True)
+        after_batch(settings, changed)
         return 1 if total_bad else 0
 
 
@@ -1074,7 +1123,9 @@ def cmd_get(args, settings) -> int:
     if args.list or not todo:
         return 0
     with one_run_at_a_time(quiet=False):
-        good, bad = record(key, fetch(todo, chan, settings), counted_as_new=False)
+        results = fetch(todo, chan, settings)
+        good, bad = record(key, results, counted_as_new=False)
+        after_batch(settings, has_new_video(chan, settings, results))
     print(f"\nDone: {good} of {len(todo)} downloaded to {folder_of(chan, settings)}" + (f"; {bad} failed" if bad else "") + ".")
     return 1 if bad else 0
 

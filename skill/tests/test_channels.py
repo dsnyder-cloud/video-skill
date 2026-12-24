@@ -182,6 +182,72 @@ class Subscriptions(unittest.TestCase):
         self.online = [video(5)] + self.online
         self.assertEqual(self.run_cmd("check"), "No channels to check.\n")
 
+    def fetch_files(self, entries, chan, settings):
+        folder = channels.folder_of(chan, settings)
+        folder.mkdir(parents=True, exist_ok=True)
+        results = []
+        for entry in entries:
+            path = folder / (entry["id"] + ".mp4")
+            if entry["id"] in self.failing:
+                results.append((entry, False, []))
+                continue
+            path.write_bytes(b"new video")
+            results.append((entry, True, [path]))
+        channels.after_download(chan, settings, results)
+        return results
+
+    def test_one_notification_for_hourly_group_despite_multiple_channel_refreshes(self):
+        self.settings["channels"]["every"] = "1d"
+        self.run_cmd("add", "@some")
+        with channels.saved() as data:
+            second = dict(data["channels"]["some-channel"], name="Second Channel")
+            data["channels"]["second-channel"] = second
+            data["hourly_stagger"] = {"groups": {"some-channel": 0, "second-channel": 0}}
+        self.settings["channels"].update(after_download=["refresh"], after_batch=["announce"])
+        self.online = [video(5), video(4)] + self.online
+        self.failing = {"video000005"}  # even partial success triggers one generic notice
+        commands = []
+        def command(argv, **kwargs):
+            commands.append(argv)
+            if argv == ["announce"]:
+                self.assertNotIn("VIDEO_CHANNEL_FOLDER", kwargs["env"])
+            else:
+                self.assertTrue(kwargs["env"]["VIDEO_CHANNEL_FOLDER"].endswith("Channel"))
+            return argparse.Namespace(returncode=0)
+        with patch.object(channels, "fetch", self.fetch_files), \
+                patch.object(channels.subprocess, "run", command), \
+                patch.object(channels.time, "time", return_value=1_800_000_000):
+            self.run_cmd("check", "--due", "--staggered")
+            self.assertEqual(self.code, 1)
+        self.assertEqual(commands, [["refresh"], ["refresh"], ["announce"]])
+
+    def test_manual_get_notification_and_noop_failure_audio(self):
+        self.run_cmd("add", "@some")
+        self.settings["channels"].update(after_download=["refresh"], after_batch=["announce"])
+        commands = []
+        def command(argv, **kwargs):
+            commands.append(argv)
+            return argparse.Namespace(returncode=0)
+        with patch.object(channels, "fetch", self.fetch_files), patch.object(channels.subprocess, "run", command):
+            self.run_cmd("get", "some", "1-2")
+            self.assertEqual(commands, [["refresh"], ["announce"]])
+            self.run_cmd("get", "some", "1-2")  # already downloaded
+            self.assertEqual(commands, [["refresh"], ["announce"]])
+            self.failing = {"video000001"}
+            self.run_cmd("get", "some", "3")
+            self.assertEqual(commands, [["refresh"], ["announce"]])
+            self.failing.clear()
+            self.run_cmd("set", "some", "--audio")
+            self.run_cmd("get", "some", "3")  # audio-only setting is authoritative
+            self.assertEqual(commands, [["refresh"], ["announce"]])
+
+    def test_add_latest_notifies_once(self):
+        self.settings["channels"].update(after_download=["refresh"], after_batch=["announce"])
+        with patch.object(channels, "fetch", self.fetch_files), \
+                patch.object(channels.subprocess, "run", return_value=argparse.Namespace(returncode=0)) as command:
+            self.run_cmd("add", "@some", "--latest", "2")
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["refresh"], ["announce"]])
+
     def test_staggered_entry_point_reserves_one_group_per_hour(self):
         self.run_cmd("add", "@some")
         self.online = [video(4)] + self.online
@@ -386,6 +452,17 @@ class AfterDownload(unittest.TestCase):
                 channels.after_download(chan, settings, [(video(1), True, [movie])])
                 log.assert_called_once()
                 self.assertTrue(movie.exists())
+
+    def test_batch_hook_failure_is_nonfatal(self):
+        settings = {"channels": {"after_batch": ["announce"]}}
+        with patch.object(channels.subprocess, "run", side_effect=OSError("offline")) as command, \
+                patch.object(channels, "note") as log:
+            channels.after_batch(settings, changed=False)
+            command.assert_not_called()
+            channels.after_batch(settings, changed=True)
+            command.assert_called_once()
+            log.assert_called_once()
+
 
 
 class ReleaseDates(unittest.TestCase):
