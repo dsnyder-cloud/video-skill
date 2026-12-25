@@ -128,6 +128,9 @@ You can ask your assistant to do all of this in plain language, or use the comma
 ./run --channels log
 ```
 
+Use `{channel} - {title} - {date_long}` for names such as `Channel - Episode Title - Dec 25, 2026.mp4`; `{date}` retains YYYY-MM-DD.
+
+
 The final `get --list` example previews the selection without downloading; confirm a large
 batch before fetching it. Remove `--list` after the selection is approved. You can select
 older videos by number, ID, link, latest count, title search or date range; the listed dates

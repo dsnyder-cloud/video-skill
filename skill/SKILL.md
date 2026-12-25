@@ -140,7 +140,7 @@ A subscription without the YouTube website: a channel is set up once, and its ne
 **Options in words:**
 
 - Folder: `--parent PATH` (defaults only) means one folder per channel inside PATH. `--folder` takes the whole pattern and may contain `{downloads}` (the skill's download folder) and `{channel}`; without `{channel}` every channel shares that one folder.
-- File name, without the ending: `{title}`, `{channel}`, `{date}` (the upload date, 2026-12-22), `{id}`, e.g. `"{date} {title}"`. A yt-dlp template (`%(…)s`) also works. Two different videos that would get the same name: the second gets ` [ID]` at its end.
+- File name, without the ending: `{title}`, `{channel}`, `{date}` (the upload date, 2026-12-22), `{date_long}` (Dec 22, 2026), `{id}`, e.g. `"{date} {title}"`. A yt-dlp template (`%(…)s`) also works. Two different videos that would get the same name: the second gets ` [ID]` at its end.
 - Interval: `30m`, `2h`, `1d`, `1w`; 15 minutes at least.
 - `run --channels set "<channel>" …` changes one channel; `--default FIELD` (folder, filename, every, quality, shorts, live, audio) gives that choice back to the defaults; `--pause` / `--resume`. `run --channels defaults …` changes the defaults later, and every channel without a choice of its own follows, also the ones already set up. Videos already downloaded are never moved or renamed.
 - A channel is named by its name, part of it, or its @name.

@@ -21,7 +21,7 @@ Options for defaults, add and set (a channel follows the defaults wherever it ha
     --parent PATH      (defaults) the folder that holds one folder per channel; same as --folder "PATH/{channel}"
     --name NAME        (add, set) your own name for the channel (also the {channel} in folder and file names)
     --folder PATH      where the videos go; may contain {downloads} and {channel}
-    --filename TEXT    file name without the ending: {title} {channel} {date} {id}, or a yt-dlp template
+    --filename TEXT    file name without the ending: {title} {channel} {date} {date_long} {id}, or a yt-dlp template
     --every TIME       how often to look: 30m, 2h, 1d, 1w (15 minutes at least)
     --quality Q        best, 1080p, 720p, 480p, 360p
     --shorts / --no-shorts, --live / --no-live     also follow Shorts / finished live streams
@@ -225,7 +225,7 @@ def clean_name(name: str) -> str:
 
 
 def name_template(filename: str, channel: str) -> Optional[str]:
-    """The person's file name ({title} {channel} {date} {id}) as a yt-dlp template; None for the plain title."""
+    """The person's file name ({title} {channel} {date} {date_long} {id}) as a yt-dlp template; None for the plain title."""
     filename = (filename or "{title}").strip()
     for ending in (".%(ext)s", ".mp4", ".mkv", ".webm"):
         if filename.lower().endswith(ending):
@@ -234,11 +234,12 @@ def name_template(filename: str, channel: str) -> Optional[str]:
         return None  # the downloader's own naming, with its "Title [ID]" rule for two videos of one title
     if "%(" not in filename:
         filename = filename.replace("%", "%%")
-    unknown = set(re.findall(r"\{(\w+)\}", filename)) - {"title", "channel", "date", "id"}
+    unknown = set(re.findall(r"\{(\w+)\}", filename)) - {"title", "channel", "date", "date_long", "id"}
     if unknown:
-        raise Problem(f"I don't know {{{sorted(unknown)[0]}}} in a file name. Use {{title}}, {{channel}}, {{date}} or {{id}}.")
+        raise Problem(f"I don't know {{{sorted(unknown)[0]}}} in a file name. Use {{title}}, {{channel}}, {{date}}, {{date_long}} or {{id}}.")
     filename = (filename.replace("{title}", "%(title)s").replace("{id}", "%(id)s")
-                .replace("{date}", "%(upload_date>%Y-%m-%d)s").replace("{channel}", clean_name(channel).replace("%", "%%")))
+                .replace("{date}", "%(upload_date>%Y-%m-%d)s")
+                .replace("{date_long}", "%(upload_date>%b %-d)s, %(upload_date>%Y)s").replace("{channel}", clean_name(channel).replace("%", "%%")))
     if "/" in filename:
         raise Problem("A file name can't contain “/”. Put folders in --folder.")
     return filename + ".%(ext)s"
@@ -436,10 +437,17 @@ def release_sidecars(chan: dict, rows: list) -> Tuple[int, int]:
                 description = description or xml_text(watched.get("description")).strip()
             source = "youtube_published"
             if not date:
-                match = re.search(r"(\d{4}-\d{2}-\d{2})(?: \[[\w-]{11}\])?$", video.stem)
-                if not match:
-                    raise ValueError("no date")
-                date = datetime.strptime(match.group(1), "%Y-%m-%d").date().isoformat()
+                # Both built-in upload date formats, optionally followed by the collision ID.
+                stem = re.sub(r" \[[\w-]{11}\]$", "", video.stem)
+                match = re.search(r"(\d{4}-\d{2}-\d{2})$", stem)
+                if match:
+                    date = datetime.strptime(match.group(1), "%Y-%m-%d").date().isoformat()
+                else:
+                    match = re.search(r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2}), (\d{4})$", stem)
+                    if not match:
+                        raise ValueError("no date")
+                    months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+                    date = datetime(int(match[3]), months.index(match[1]) + 1, int(match[2])).date().isoformat()
                 source = "youtube_upload_date"
             root = ET.Element("episodedetails")
             for field, value in (("title", row["title"]), ("showtitle", chan["name"]), ("aired", date),

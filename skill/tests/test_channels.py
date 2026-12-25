@@ -529,6 +529,20 @@ class ReleaseDates(unittest.TestCase):
                 self.assertEqual(channels.ET.parse(side).findtext("premiered"), "2025-10-01")
                 self.assertEqual(channels.ET.parse(side).findtext("datesource"), "youtube_upload_date")
 
+    def test_long_date_template_and_release_fallback(self):
+        self.assertEqual(channels.name_template("{channel} - {title} - {date_long}", "Test"),
+                         "Test - %(title)s - %(upload_date>%b %-d)s, %(upload_date>%Y)s.%(ext)s")
+        with tempfile.TemporaryDirectory() as d:
+            movie = Path(d) / "Show - Episode - Jan 5, 2026 [abcd1234567].mp4"
+            movie.touch()
+            row = {"file": str(movie), "id": "abcd1234567", "title": "Episode"}
+            chan = {"channel_id": CHANNEL, "name": "Show"}
+            with patch.object(channels, "published_metadata", return_value={}), patch.object(channels, "watch_metadata", return_value={}):
+                self.assertEqual(channels.release_sidecars(chan, [row]), (1, 0))
+                root = channels.ET.parse(movie.with_suffix(".nfo")).getroot()
+                self.assertEqual(root.findtext("aired"), "2026-01-05")
+                self.assertEqual(root.findtext("datesource"), "youtube_upload_date")
+
     def test_future_download_writes_sidecar_only_when_enabled(self):
         with tempfile.TemporaryDirectory() as d:
             movie = Path(d) / "Video 2026-03-07.mp4"
