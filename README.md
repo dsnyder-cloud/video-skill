@@ -12,6 +12,27 @@ and handle authorized HLS stream links. Site access and available quality can va
 
 Only download videos you have the right to keep, and follow each site's rules.
 
+## Index local video metadata
+
+Use the local-only scanner to create standard NFO sidecars beside existing videos.
+It reads container tags and technical properties, recognizes names using a private
+alias dictionary and explicit filename lists, and leaves uncertain fields blank.
+It never renames, re-encodes, or overwrites videos or an existing NFO. It does not
+send filenames or footage to a metadata service.
+
+```sh
+./run --metadata /path/to/videos --dictionary .runtime/metadata-dictionary.json --state .runtime/metadata-state.json --limit 25
+./run --metadata /path/to/videos --dictionary .runtime/metadata-dictionary.json --state .runtime/metadata-state.json --write
+```
+
+The first command previews counts only; omit `--limit` for the entire folder.
+An optional locally managed dictionary has `studios` and `actors` mappings from
+normalized aliases to display names, plus per-file `overrides` guarded by file
+size and modification time. Keep it and the progress/failure state private.
+Use `--mount` to require a mounted media volume. An operating-system scheduler
+may invoke the same command periodically; settled files with existing NFOs are
+skipped and transient failures retried with backoff.
+
 ## What you need
 
 - A **Mac with Apple silicon** (M1 or newer). Setup doesn't work on Intel Macs, Windows or Linux yet.

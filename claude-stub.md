@@ -3,7 +3,7 @@ name: video
 description: >-
   Download videos from YouTube, Reddit, RedGifs, TikTok, Instagram, X (Twitter), XNXX, Pornhub and xHamster, plus photos from Reddit (incl. slideshows) and X (also everything open in Chrome tabs), follow YouTube channels (subscribe: new videos download by themselves; pick older ones), fetch existing
   YouTube transcripts/subtitles or archive spoken video content as text, and download HLS streams (m3u8) with yt-dlp and ffmpeg.
-  Use for transcript/subtitle retrieval, text-first video archiving, video/audio downloads,
+  Use for local video NFO indexing, transcript/subtitle retrieval, text-first video archiving, video/audio downloads,
   protected streams with authentication headers, and download failures including nsig,
   403 or browser-cookie issues.
 ---
@@ -20,3 +20,5 @@ This is a discovery stub. Dave's own copy of the skill lives on the external dri
    - `run --doctor` shows the tool versions. If the runtime is missing, run bootstrap-mac.sh in that folder.
 4. Dave's defaults (settings.json, 2026-12-16): files go to his default downloads folder (`download_folder` in settings.local.json, now ~/Library/CloudStorage/Dropbox/Downloads) unless he names another; his Chrome YouTube sign-in is used automatically when a download needs it (`cookies_browser`), without asking. Videos come out as H.264 + AAC MP4 so they play everywhere (`h264`). If his default downloads folder changes, update settings.json, commit and push.
 5. Claude's command sandbox cannot read Chrome's profile folder (the Claude app itself has Full Disk Access since 2026-12-16). Run every Reddit download, every Chrome-tabs run with Reddit tabs, and any retry with the Chrome sign-in outside the sandbox; macOS may also ask Dave once to allow "Chrome Safe Storage" in Keychain. Never print cookie contents or counts.
+
+For local video metadata, use the main skill's `./run --metadata` workflow; required aliases/state remain private.

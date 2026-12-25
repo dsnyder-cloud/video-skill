@@ -27,6 +27,7 @@ script=download_video.py
 [ "${1:-}" != --chrome-tabs ] || { shift; script=chrome_tabs.py; }
 # Channels read the settings themselves (the background check starts without this launcher).
 [ "${1:-}" != --channels ] || { shift; exec python3 -B "$base/skill/scripts/channels.py" "$@"; }
+[ "${1:-}" != --metadata ] || { shift; exec python3 -B "$base/skill/scripts/metadata.py" "$@"; }
 # Settings: settings.json (shared defaults), overridden by settings.local.json if present (your own, never committed).
 eval "$(python3 -I -c 'import json,os,shlex,sys; s=json.load(open(sys.argv[1])); s.update(json.load(open(sys.argv[2])) if os.path.exists(sys.argv[2]) else {}); print("export VIDEO_DOWNLOAD_DIR="+shlex.quote(os.path.expanduser(s["download_folder"]))); print("auto_cookies="+shlex.quote(s.get("cookies_browser") or "")); print("h264="+("1" if s.get("h264") else ""))' "$base/settings.json" "$base/settings.local.json")"
 set -- --js-runtimes "node:$base/.runtime/env/bin/node" "$@"

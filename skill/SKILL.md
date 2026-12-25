@@ -3,7 +3,7 @@ name: video
 description: >-
   Download videos from YouTube, Reddit, RedGifs, TikTok, Instagram, X (Twitter), XNXX, Pornhub and xHamster, plus photos from Reddit (incl. slideshows) and X (also everything open in Chrome tabs), fetch existing
   YouTube transcripts/subtitles or archive spoken video content as text, and download HLS streams (m3u8) with yt-dlp and ffmpeg.
-  Use for transcript/subtitle retrieval, text-first video archiving, video/audio downloads,
+  Use for local video NFO metadata indexing, transcript/subtitle retrieval, text-first video archiving, video/audio downloads,
   protected streams with authentication headers, and download failures including nsig,
   403 or browser-cookie issues.
 ---
@@ -11,6 +11,17 @@ description: >-
 # Video (YouTube downloader)
 
 Dave's `video` skill (renamed from youtube-downloader on 2026-12-16).
+
+## Local video NFO indexing
+
+Use `./run --metadata ROOT --dictionary PRIVATE_JSON --state PRIVATE_STATE` for
+a metadata-only preview (add `--limit 25` for a sample). With permission, add
+`--write` to create missing same-basename NFOs. Use `--mount MOUNT` for a mounted
+share and `--after-run EXECUTABLE` for an authorized silent catalog refresh. Keep
+aliases and precise per-file corrections in the ignored local dictionary; never
+commit actual file names, metadata or private paths. Existing NFOs and original
+videos are never overwritten. Explicit embedded metadata and approved aliases
+take priority; do not invent missing identities, dates, or studios.
 
 ## Works With the Klipp Skill (Dave, 2026-12-16)
 
