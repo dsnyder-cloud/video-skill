@@ -19,6 +19,14 @@ class MetadataTests(unittest.TestCase):
             p=Path(x)/"clip.nfo";m.exclusive_publish(p,raw);self.assertEqual(p.read_bytes(),raw)
             with self.assertRaises(FileExistsError):m.exclusive_publish(p,b"other")
             self.assertEqual(p.read_bytes(),raw)
+    def test_inventory_asks_nothing_per_file(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parents[2]/".runtime/tmp") as x:
+            root=Path(x);inner=root/"inner";inner.mkdir();(root/".hidden").mkdir();(root/".hidden/z.mp4").touch()
+            for n in ("a.mp4","a.nfo","b.mp4"):(inner/n).touch()
+            (root/"link.mp4").symlink_to(inner/"b.mp4");(root/"folder").symlink_to(inner,target_is_directory=True)
+            with patch.object(Path,"lstat",side_effect=AssertionError("asked")),patch.object(Path,"stat",side_effect=AssertionError("asked")):
+                self.assertEqual(m.inventory(root),([inner/"b.mp4"],2,1,0,[]))
     def test_inventory(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parents[2]/".runtime/tmp") as x:
             p=Path(x)
