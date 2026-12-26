@@ -16,6 +16,7 @@ Usage (through the launcher):
     run --channels get NAME PICKS [...]     download older videos: numbers, ranges, IDs, links, --latest, --search, --since
     run --channels schedule on|off|status   the background check (a launchd agent on this Mac)
     run --channels log                      what the checks downloaded
+    run --channels health-card [--output PNG]  visual read-only subscription report
 
 Options for defaults, add and set (a channel follows the defaults wherever it has no choice of its own):
     --parent PATH      (defaults) the folder that holds one folder per channel; same as --folder "PATH/{channel}"
@@ -1455,6 +1456,18 @@ def cmd_log(args, settings) -> int:
     return 0
 
 
+def cmd_health_card(args, settings) -> int:
+    import channel_health
+    try:
+        status = channel_health.collect(sys.modules[__name__], settings)
+        path = channel_health.save_png(channel_health.render_svg(status),
+                                       args.output or BASE / ".runtime/reports/video-health.png")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise Problem(f"Could not create the Video health card: {type(error).__name__}. Check local status and the bundled SVG renderer.") from None
+    print(json.dumps({"image": str(path), "report": status}, ensure_ascii=False))
+    return 0
+
+
 # ---------------------------------------------------------------- the background check (launchd)
 
 def agent_file() -> Path:
@@ -1597,6 +1610,8 @@ def build_parser() -> argparse.ArgumentParser:
     schedule.add_argument("--staggered", action=argparse.BooleanOptionalAction, default=None,
                           help="with on: distribute daily subscriptions over 24 hourly groups")
     commands.add_parser("log").add_argument("--lines", type=int, default=30)
+    health = commands.add_parser("health-card", help="render a read-only PNG health report")
+    health.add_argument("--output", type=Path, help="PNG file location (default: .runtime/reports/video-health.png)")
     failures=commands.add_parser("failures")
     failures.add_argument("--threshold",type=int,default=REPORT_FAILURES)
     failures.add_argument("--json",action="store_true")
@@ -1608,7 +1623,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"sidecars": cmd_sidecars, "defaults": cmd_defaults, "add": cmd_add, "list": cmd_list, "set": cmd_set, "remove": cmd_remove, "check": cmd_check,
-            "videos": cmd_videos, "get": cmd_get, "schedule": cmd_schedule, "log": cmd_log, "failures": cmd_failures, "skip-failed": cmd_skip_failed}
+            "videos": cmd_videos, "get": cmd_get, "schedule": cmd_schedule, "log": cmd_log, "failures": cmd_failures, "skip-failed": cmd_skip_failed, "health-card": cmd_health_card}
 
 
 def main(argv: List[str]) -> int:

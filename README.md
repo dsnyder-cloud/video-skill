@@ -126,6 +126,7 @@ You can ask your assistant to do all of this in plain language, or use the comma
 ./run --channels get "@ExampleChannel" 3 5-8 --shorts
 ./run --channels get "@ExampleChannel" --shorts --all --list
 ./run --channels log
+./run --channels health-card # local PNG report of live saved state and recent activity
 ```
 
 Use `{channel} - {title} - {date_long}` for names such as `Channel - Episode Title - Dec 25, 2026.mp4`; `{date}` retains YYYY-MM-DD.
@@ -136,6 +137,16 @@ batch before fetching it. Remove `--list` after the selection is approved. You c
 older videos by number, ID, link, latest count, title search or date range; the listed dates
 for older videos may be approximate, but upload dates in filenames come from the video.
 Completed downloads are skipped by default. `--again` allows an intentional repeat.
+
+### Visual health report
+
+Ask your assistant how Video is doing and it attaches the latest dashboard image. Or run
+`./run --channels health-card` to generate a PNG (use `--output PATH.png` to choose a
+location). See active/paused subscriptions, last-24-hour recorded downloads, retry counts,
+scheduler status, completed daily channel checks, and recent catalog/notification receipts.
+The dashboard contains aggregate metrics only, not private titles or file paths. It reads
+local saved state and does not start downloads, run network checks, or change settings.
+PNG rendering uses the bundled FFmpeg build with SVG support.
 
 ### Thumbnails, release dates and media libraries
 
