@@ -106,6 +106,11 @@ Turn it off with `./run --channels schedule off`. If you follow many daily chann
 about every hour, without a burst after sleep or a long download. The other intervals
 are unchanged. New daily channels join the smallest group, and removing one does
 not reshuffle the others. `schedule on --no-staggered` restores ordinary interval checks.
+Within the selected group, at most two read-only channel listings are prefetched while
+the downloader works. Downloads, conversions, publication to network storage, sidecars
+and catalog refreshes still run one at a time, in channel order. A stalled listing times
+out and the next channel can proceed; retries retain their existing limits. The scheduler
+does not reserve extra groups or run overlapping download batches.
 Following a channel normally starts with future uploads. Ask for older downloads explicitly;
 the initial recent uploads are marked as already seen so subscribing does not fetch the archive.
 

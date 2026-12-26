@@ -41,6 +41,8 @@ import xml.etree.ElementTree as ET
 from http.client import HTTPException
 from urllib.request import Request, urlopen
 import contextlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import importlib.util
 import hashlib
@@ -70,6 +72,8 @@ RETRY_FAST_TRIES = 5  # after these, retry at most daily; never forget a failed 
 RETRY_LIMIT = 3  # extra failed videos per background wake, separate from normal group
 REPORT_FAILURES = 3  # ask the person after three unsuccessful attempts
 KEEP_HISTORY = 300
+DISCOVERY_WORKERS = 2  # overlap read-only tab listings; media publication stays serial
+LISTING_TIMEOUT = 90  # a stalled listing must not block all subscriptions
 DEFAULTS = {"every": "1h", "folder": "{downloads}/{channel}", "filename": "{title}", "quality": None,
             "shorts": False, "live": False, "audio": False}
 FIELDS = tuple(DEFAULTS)
@@ -309,7 +313,11 @@ def listing(address: str, tab: str, limit: Optional[int]) -> Tuple[dict, List[di
     cmd = ["yt-dlp", "--flat-playlist", "--extractor-args", "youtubetab:approximate_date", "-J"]
     if limit:
         cmd += ["--playlist-end", str(limit)]
-    result = subprocess.run(cmd + [f"{address}/{TABS[tab]}"], capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd + [f"{address}/{TABS[tab]}"], capture_output=True, text=True,
+                                timeout=LISTING_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Problem("YouTube channel listing timed out; try the next check.") from None
     if result.returncode != 0:
         error = (result.stderr.strip().splitlines() or ["yt-dlp failed"])[-1]
         if "does not have a" in error and "tab" in error:
@@ -891,9 +899,73 @@ def record(key: str, results, counted_as_new: bool) -> Tuple[int, int]:
     return good, bad
 
 
-def check_channel(key: str, settings: dict, automatic: bool = False) -> Tuple[int, int, bool]:
+def discovery_signature(chan: dict, settings: dict) -> tuple:
+    """Immutable input for a read-only discovery task; never share channel state."""
+    return chan["address"], tuple(tabs_of(chan, settings)), chan["channel_id"]
+
+
+def discover_tabs(signature: tuple) -> list:
+    """No download, saved-state access, media paths or writes in the worker."""
+    address, tabs, _ = signature
+    return [entry for tab in tabs for entry in listing(address, tab, LOOK)[1]]
+
+
+@contextlib.contextmanager
+def prefetched_channels(plan):
+    """Look ahead by at most two channel probes while keeping the writer ordered.
+
+    Only a listing request runs in the worker; no metadata side effects, state,
+    downloads, publication or notifications can be touched by it.
+    """
+    with ThreadPoolExecutor(max_workers=DISCOVERY_WORKERS) as pool:
+        remaining = iter(plan)
+        pending = deque()
+
+        def submit_next():
+            try:
+                key, signature = next(remaining)
+            except StopIteration:
+                return
+            pending.append((key, signature, pool.submit(discover_tabs, signature)))
+
+        for _ in range(DISCOVERY_WORKERS):
+            submit_next()
+
+        def ordered():
+            while pending:
+                key, signature, future = pending.popleft()
+                # Resolve the current probe before refilling the bounded window;
+                # the remaining probes can run while the writer handles this one.
+                try:
+                    entries = future.result()
+                    prefetched = (signature, entries, None)
+                except Problem as error:
+                    prefetched = (signature, None, error)
+                submit_next()
+                yield key, prefetched
+        try:
+            yield ordered()
+        finally:
+            for _, _, future in pending:
+                future.cancel()
+
+
+def check_channel(key: str, settings: dict, automatic: bool = False,
+                  prefetched=None, allow_paused: bool = True) -> Tuple[int, int, bool]:
+    # Read the current channel after discovery: a concurrent remove/pause is
+    # honored, and a changed address or tab selection invalidates the probe.
     with saved(write=False) as data:
-        chan = json.loads(json.dumps(data["channels"][key]))
+        current = data["channels"].get(key)
+        if current is None or (current.get("paused") and not allow_paused):
+            return 0, 0, False
+        chan = json.loads(json.dumps(current))
+    signature = discovery_signature(chan, settings)
+    if prefetched is not None and prefetched[0] == signature:
+        _, listed, error = prefetched
+        if error is not None:
+            raise error
+    else:
+        listed = discover_tabs(signature)
     seen, fresh, skipped = set(chan["seen"]), [], []
     already_downloaded = {item["id"] for item in chan["downloaded"]}
     failed_all = set(chan["failed"]) - already_downloaded
@@ -902,20 +974,18 @@ def check_channel(key: str, settings: dict, automatic: bool = False) -> Tuple[in
         eligible=sorted(failed_all,key=lambda v:(chan.get("retry_after",{}).get(v,0),v))
         failed=set(v for v in eligible[:RETRY_LIMIT] if chan.get("retry_after",{}).get(v,0)<=time.time())
     observed = set()
-    for tab in tabs_of(chan, settings):
-        _, entries = listing(chan["address"], tab, LOOK)
-        for entry in entries:
-            video = entry["id"]
-            if video in observed:
-                continue
-            observed.add(video)
-            if (video in failed_all and video not in failed) or (video in seen and video not in failed) or entry["live_status"] in ("is_upcoming", "is_live"):
-                continue  # premieres and running streams are taken once they are finished videos
-            if entry["availability"] in LOCKED or not wanted(entry, chan):
-                if video not in failed_all:
-                    skipped.append(video)
-            else:
-                fresh.append(entry)
+    for entry in listed:
+        video = entry["id"]
+        if video in observed:
+            continue
+        observed.add(video)
+        if (video in failed_all and video not in failed) or (video in seen and video not in failed) or entry["live_status"] in ("is_upcoming", "is_live"):
+            continue  # premieres and running streams are taken once they are finished videos
+        if entry["availability"] in LOCKED or not wanted(entry, chan):
+            if video not in failed_all:
+                skipped.append(video)
+        else:
+            fresh.append(entry)
     # An explicitly requested older video can fail after it was already in the
     # subscription baseline or has fallen outside the recent listing. Retry the
     # exact recorded ID; do not treat it as a new subscription upload.
@@ -1229,25 +1299,28 @@ def cmd_check(args, settings) -> int:
                         >= parse_interval(opt(data["channels"][k], settings, "every")) - 60]
             retries=retry_due(data,keys,time.time()) if args.staggered else {}
             names = {k: data["channels"][k]["name"] for k in [*keys,*retries]}
+            plan = [(key, discovery_signature(data["channels"][key], settings)) for key in keys]
         if not keys and not retries:
             if not args.due:
                 print("No channels to check.")
             return 0
         total_good = total_bad = 0
         changed = False
-        for key in keys:
-            try:
-                good, bad, channel_changed = check_channel(key, settings, automatic=True) if args.due else check_channel(key, settings)
-            except Problem as problem:
-                print(f"✗ {names[key]}: {problem}")
-                note(f"{names[key]}: {problem}")
-                total_bad += 1
-                continue
-            total_good, total_bad = total_good + good, total_bad + bad
-            changed = changed or channel_changed
-            if not args.due or good or bad:
-                print(f"{names[key]}: " + (f"{good} new video(s) downloaded" if good else "nothing new")
-                      + (f", {bad} failed (will be tried again)" if bad else ""), flush=True)
+        with prefetched_channels(plan) as discoveries:
+            for key, prefetched in discoveries:
+                try:
+                    good, bad, channel_changed = check_channel(
+                        key, settings, automatic=args.due, prefetched=prefetched, allow_paused=bool(args.channel))
+                except Problem as problem:
+                    print(f"✗ {names[key]}: {problem}")
+                    note(f"{names[key]}: {problem}")
+                    total_bad += 1
+                    continue
+                total_good, total_bad = total_good + good, total_bad + bad
+                changed = changed or channel_changed
+                if not args.due or good or bad:
+                    print(f"{names[key]}: " + (f"{good} new video(s) downloaded" if good else "nothing new")
+                          + (f", {bad} failed (will be tried again)" if bad else ""), flush=True)
         for key,videos in retries.items():
             try:
                 good,bad,channel_changed=retry_channel(key,videos,settings)

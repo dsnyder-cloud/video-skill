@@ -7,6 +7,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -210,6 +211,86 @@ class Subscriptions(unittest.TestCase):
             self.run_cmd("get", "some", "video000002", "video000004")
         self.assertEqual({item["id"]: item["title"] for item in self.chan()["downloaded"]},
                          {"video000002": "Video 2", "video000004": "Short Title"})
+
+    def test_group_prefetches_two_independent_channels_while_writer_stays_ordered(self):
+        self.run_cmd("add", "@some")
+        with channels.saved() as data:
+            base = data["channels"]["some-channel"]
+            data["channels"].clear()
+            for index in range(4):
+                data["channels"][str(index)] = dict(base, name=str(index), address=f"test/{index}",
+                                                      channel_id="UC" + str(index)*22)
+        first_two = threading.Barrier(2, timeout=4)
+        third_started = threading.Event()
+        lock = threading.Lock()
+        active = peak = 0
+        fetch_order = []
+        def probe(address, tab, limit):
+            nonlocal active, peak
+            index = int(address.rsplit("/", 1)[1])
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if index < 2:
+                    first_two.wait()
+                if index == 2:
+                    third_started.set()
+                return {}, [video(4+index)]
+            finally:
+                with lock:
+                    active -= 1
+        def writer(entries, chan, settings):
+            if not fetch_order:
+                self.assertTrue(third_started.wait(4), "next discovery must overlap the first writer")
+            fetch_order.append(chan["name"])
+            return self.fetch(entries, chan, settings)
+        with patch.object(channels, "listing", probe), patch.object(channels, "fetch", writer):
+            self.run_cmd("check")
+        self.assertEqual(self.code, 0)
+        self.assertEqual(peak, 2)
+        self.assertEqual(fetch_order, ["0", "1", "2", "3"])
+        with channels.saved(write=False) as data:
+            self.assertTrue(all(len(chan["downloaded"]) == 1 for chan in data["channels"].values()))
+
+    def test_failed_probe_does_not_block_another_channel_or_record_check(self):
+        self.run_cmd("add", "@some")
+        with channels.saved() as data:
+            base = data["channels"]["some-channel"]
+            base["last_check"] = 123
+            data["channels"]["other"] = dict(base, name="Other", address="test/other")
+        def probe(address, tab, limit):
+            if address == "test/other":
+                return {}, [video(4)]
+            raise channels.Problem("listing unavailable")
+        with patch.object(channels, "listing", probe):
+            report = self.run_cmd("check")
+        self.assertEqual(self.code, 1)
+        self.assertIn("listing unavailable", report)
+        with channels.saved(write=False) as data:
+            self.assertEqual(data["channels"]["some-channel"]["last_check"], 123)
+            self.assertFalse(data["channels"]["some-channel"]["downloaded"])
+            self.assertEqual(len(data["channels"]["other"]["downloaded"]), 1)
+
+    def test_prefetched_state_is_revalidated_before_writing(self):
+        self.run_cmd("add", "@some")
+        signature = channels.discovery_signature(self.chan(), self.settings)
+        prefetch = (signature, [video(4)], None)
+        with channels.saved() as data:
+            data["channels"]["some-channel"]["paused"] = True
+        self.assertEqual(channels.check_channel("some-channel", self.settings,
+                                                prefetched=prefetch, allow_paused=False), (0,0,False))
+        self.assertFalse(self.fetched)
+        with channels.saved() as data:
+            data["channels"]["some-channel"]["paused"] = False
+            data["channels"]["some-channel"]["shorts"] = True
+        self.online = [video(5)]
+        channels.check_channel("some-channel", self.settings, prefetched=prefetch)
+        self.assertEqual(self.fetched, [["video000005"]])
+        with channels.saved() as data:
+            data["channels"].clear()
+        self.assertEqual(channels.check_channel("some-channel", self.settings,
+                                                prefetched=prefetch), (0,0,False))
 
     def test_due_follows_each_channels_interval(self):
         self.run_cmd("add", "@some", "--every", "1h")
