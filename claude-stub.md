@@ -3,7 +3,7 @@ name: video
 description: >-
   Download videos from YouTube, Reddit, RedGifs, TikTok, Instagram, X (Twitter), XNXX, Pornhub and xHamster, plus photos from Reddit (incl. slideshows) and X (also everything open in Chrome tabs), follow YouTube channels (subscribe: new videos download by themselves; pick older ones), fetch existing
   YouTube transcripts/subtitles or archive spoken video content as text, and download HLS streams (m3u8) with yt-dlp and ffmpeg.
-  Use for local video NFO indexing, transcript/subtitle retrieval, text-first video archiving, video/audio downloads,
+  Use for Video skill health and subscription progress reports, local video NFO indexing, transcript/subtitle retrieval, text-first video archiving, video/audio downloads,
   protected streams with authentication headers, and download failures including nsig,
   403 or browser-cookie issues.
 ---
@@ -22,3 +22,5 @@ This is a discovery stub. Dave's own copy of the skill lives on the external dri
 5. Claude's command sandbox cannot read Chrome's profile folder (the Claude app itself has Full Disk Access since 2026-12-16). Run every Reddit download, every Chrome-tabs run with Reddit tabs, and any retry with the Chrome sign-in outside the sandbox; macOS may also ask Dave once to allow "Chrome Safe Storage" in Keychain. Never print cookie contents or counts.
 
 For local video metadata, use the main skill's `./run --metadata` workflow; required aliases/state remain private.
+
+When asked how Video is doing, use the main skill's health-card workflow and attach the current PNG report in the chat.

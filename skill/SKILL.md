@@ -3,7 +3,7 @@ name: video
 description: >-
   Download videos from YouTube, Reddit, RedGifs, TikTok, Instagram, X (Twitter), XNXX, Pornhub and xHamster, plus photos from Reddit (incl. slideshows) and X (also everything open in Chrome tabs), fetch existing
   YouTube transcripts/subtitles or archive spoken video content as text, and download HLS streams (m3u8) with yt-dlp and ffmpeg.
-  Use for local video NFO metadata indexing, transcript/subtitle retrieval, text-first video archiving, video/audio downloads,
+  Use for Video skill health and subscription progress reports, local video NFO metadata indexing, transcript/subtitle retrieval, text-first video archiving, video/audio downloads,
   protected streams with authentication headers, and download failures including nsig,
   403 or browser-cookie issues.
 ---
