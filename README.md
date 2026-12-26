@@ -140,13 +140,18 @@ Completed downloads are skipped by default. `--again` allows an intentional repe
 
 ### Visual health report
 
-Ask your assistant how Video is doing and it attaches the latest dashboard image. Or run
-`./run --channels health-card` to generate a PNG (use `--output PATH.png` to choose a
-location). See active/paused subscriptions, last-24-hour recorded downloads, retry counts,
-scheduler status, completed daily channel checks, and recent catalog/notification receipts.
-The dashboard contains aggregate metrics only, not private titles or file paths. It reads
-local saved state and does not start downloads, run network checks, or change settings.
-PNG rendering uses the bundled FFmpeg build with SVG support.
+Ask your assistant how Video is doing for a visual dashboard in the chat. Clients with
+native rich visuals can present cards, indicators and progress bars in their own style.
+The assistant uses actual saved state: active/paused subscriptions, last-24-hour recorded
+downloads, retry counts, scheduler status, completed daily channel checks, and recent
+catalog/notification receipts. The layout is flexible; missing measurements stay unknown.
+
+`./run --channels health-card` prints a structured aggregate JSON report and creates an
+optional PNG (use `--output PATH.png` to choose a location). The PNG can be used in clients
+without native visuals or when an image is wanted. A concise text report is also suitable
+where graphics cannot be shown. The report contains aggregate metrics only, not private
+titles or file paths. It reads local saved state and does not start downloads, run network
+checks, or change settings. PNG rendering uses the bundled FFmpeg build with SVG support.
 
 ### Thumbnails, release dates and media libraries
 

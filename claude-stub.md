@@ -23,4 +23,4 @@ This is a discovery stub. Dave's own copy of the skill lives on the external dri
 
 For local video metadata, use the main skill's `./run --metadata` workflow; required aliases/state remain private.
 
-When asked how Video is doing, use the main skill's health-card workflow and attach the current PNG report in the chat.
+When asked how Video is doing, use the main skill's live health-report workflow. Prefer the client's native in-chat visual dashboard; the PNG is an optional fallback or requested image. The graphic is guidance, not a fixed design.
